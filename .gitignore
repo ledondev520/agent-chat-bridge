@@ -1,0 +1,11 @@
+# Local runtime config and state (contain session UUIDs and receipts)
+config.json
+receipts/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS / editor
+.DS_Store
