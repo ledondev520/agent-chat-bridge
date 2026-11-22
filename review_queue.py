@@ -114,7 +114,7 @@ async def _native(cli, method, params):
                 return response['result']
         raise RuntimeError('Codex closed the local RPC connection')
     try:
-        await rpc(1, 'initialize', {'clientInfo': {'name': 'codex-antigravity-bridge', 'version': '1'}, 'capabilities': {'experimentalApi': True}})
+        await rpc(1, 'initialize', {'clientInfo': {'name': 'agent-chat-bridge', 'version': '1'}, 'capabilities': {'experimentalApi': True}})
         write({'method': 'initialized'})
         return await rpc(2, method, params)
     finally:

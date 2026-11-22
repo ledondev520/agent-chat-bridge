@@ -1,10 +1,6 @@
 {
   "codex": "00000000-0000-4000-8000-000000000001",
-  "codex_review_chats": [
-    "00000000-0000-4000-8000-000000000001"
-  ],
-  "retired_codex_review_chats": [],
   "antigravity": "00000000-0000-4000-8000-000000000002",
-  "blocked_antigravity_chats": [],
+  "claude": "00000000-0000-4000-8000-000000000003",
   "codex_cli": "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 }
