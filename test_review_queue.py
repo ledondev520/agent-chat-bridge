@@ -229,6 +229,35 @@ elif r['method']=='thread/queue/delete':
             add.assert_called_once()
             remove.assert_called_once_with(__file__, B, 'item-b1')
 
+    def test_optional_review_assignment_banner_applies_to_reviewers_and_transfers_cleanly(self):
+        banner = '[Review Rule] Static diff review only.'
+        self.c['review_assignment'] = banner
+        # Direct send to a reviewer carries the banner without becoming transferable.
+        self.submit(chat=B)
+        [(chat, _, direct_text)] = review_queue.pending([B])
+        self.assertEqual(chat, B)
+        self.assertIn(banner, direct_text.splitlines())
+        self.assertNotIn('reviewOwner', self.receipt())
+        # Pooled send stamps reviewHeaderVersion=2 and transfers cleanly while verifying banner digest.
+        mid2 = '99999999-9999-4999-8999-999999999999'
+        body = 'Please review commit ' + ('c' * 40)
+        out = bridge.send(self.c, 'codex', body, mid2, from_chat=AG,
+                          command=lambda args, **k: self.enqueue(args[3], args[5], 'pooled-item') or 'queued')
+        self.assertEqual(out['reviewHeaderVersion'], 2)
+        self.event(A, 'task_started')
+        with closing(sqlite3.connect(self.home / '.codex/queue_1.sqlite')) as db, db:
+            db.execute('DELETE FROM queued_items WHERE thread_id=?', (B,))
+        with patch.object(review_queue, 'add_copy') as add, patch.object(review_queue, 'remove_original', return_value=True):
+            pulled = self.pull()
+            self.assertEqual(pulled['action'], 'pulled')
+            self.assertEqual(pulled['id'], mid2)
+            self.assertIn(banner, add.call_args.args[-1].splitlines())
+        # Invalid multiline review_assignment fails closed in config().
+        with patch.object(bridge, 'ROOT', self.home):
+            (self.home / 'config.json').write_text(json.dumps({**self.c, 'review_assignment': 'line1\nline2'}))
+            with self.assertRaises(ValueError):
+                bridge.config()
+
 
 if __name__ == '__main__':
     unittest.main()

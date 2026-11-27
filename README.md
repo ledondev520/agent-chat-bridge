@@ -111,6 +111,6 @@ agent-chat-bridge receipt <消息UUID>
 
 ## 进阶与测试
 
-- Codex 多审池负载均衡（空闲主审优先从最忙同伴拉取积压；`--wait` 锁内复核归属并自动跟随 `reviewOwner` 转移）、旧会话转向、黑名单等可选字段见 `bridge.py`。
+- Codex 多审池负载均衡（空闲主审优先从最忙同伴拉取积压；`--wait` 锁内复核归属并自动跟随 `reviewOwner` 转移）、可选主审分工横幅（`review_assignment`）、旧会话转向、黑名单等可选字段见 `bridge.py`。
 - 离线单测：`python3 -m unittest -v`
 - 协议：[MIT](LICENSE)

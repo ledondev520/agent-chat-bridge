@@ -96,6 +96,9 @@ def config():
     claude_cli = c.get('claude_cli')
     if claude_cli is not None and (not isinstance(claude_cli, str) or not claude_cli.strip()):
         raise ValueError('claude_cli must be a non-empty path string')
+    assignment = c.get('review_assignment')
+    if assignment is not None and (not isinstance(assignment, str) or not assignment.strip() or '\n' in assignment):
+        raise ValueError('review_assignment must be a non-empty single-line string')
     return c
 
 
@@ -572,7 +575,12 @@ def send(c, to, message, message_id, ag_factory=None, command=run, chat=None, fr
         conventional_cr = (re.search(r'\b[0-9a-f]{40}\b', message) and
                            re.search(r'(?:请|申请|请求|please).{0,180}?(?:审查|复审|续审|终审|\bCR\b|review)', message[:600], re.I))
         transferable = pooled and from_chat is not None and (review or conventional_cr)
-        text = (review_header(message_id, from_chat, sender_side) if transferable else header) + '\n' + message
+        assignment = c.get('review_assignment')
+        if transferable:
+            header = review_header(message_id, from_chat, sender_side)
+        if to == 'codex' and target_chat in reviewers and assignment:
+            header += '\n' + assignment
+        text = header + '\n' + message
         # 1. Preflight before marking this ID as dispatched: refuse nonexistent/empty/busy chats.
         ag = (ag_factory or open_antigravity)() if to == 'antigravity' else None
         ag_transport = getattr(ag, 'transport', None) if ag else None
@@ -617,6 +625,8 @@ def send(c, to, message, message_id, ag_factory=None, command=run, chat=None, fr
                 save(STATE / 'last-review-chat', target_chat)
             if transferable:
                 receipt['reviewOwner'] = target_chat
+                if assignment:
+                    receipt['reviewHeaderVersion'] = 2
             receipt = attach_chat_names(receipt, resolve_reply=False)
             save(path, receipt)
             try:
@@ -1087,6 +1097,11 @@ def pull_review(c, dest):
                 or r.get('status') not in ('queued', 'confirmed')):
             continue
         prefix = review_header(mid, author, author_side) + '\n'
+        if r.get('reviewHeaderVersion') == 2:
+            assignment = c.get('review_assignment')
+            if not assignment:
+                continue
+            prefix += assignment + '\n'
         if not text.startswith(prefix) or delivery_digest('codex', source, text[len(prefix):], author, author_side) != r['digest']:
             continue
         # Indeterminate add/crash keeps the original as owner; copied messages must pass review-start.
