@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Local CLI bridge between existing Codex, Antigravity, and Claude Code sessions.
 
-Provides idempotent background delivery, load-aware Codex review pool routing,
-single-owner backlog handoff, sanitized receipts, and bounded tail reads without
-UI automation or direct database writes.
+Provides idempotent background delivery via Antigravity's official sidecar/agentapi,
+Codex desktop queue CLI, and Claude Code headless resume, with load-aware review pool
+routing, single-owner backlog handoff, readable session names, sanitized receipts, and
+bounded tail reads without UI automation or direct database writes.
 """
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -13,12 +15,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 import uuid
 from contextlib import contextmanager
 import review_queue
@@ -30,35 +31,12 @@ CLAUDE_PERMISSION_MODES = ('default', 'plan', 'acceptEdits', 'dontAsk', 'auto', 
 UUID = re.compile(r'^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$')
 MAX_MESSAGE = 16384
 MAX_RESPONSE = 32 * 1024 * 1024
-PAGE_STEPS = 64
 CONTEXT_WARN_TOKENS = 260_000
 CLAUDE_RUN_TIMEOUT = 1800
-SERVICE = '/exa.language_server_pb.LanguageServerService/'
 
 
 class ResponseTooLarge(RuntimeError):
     pass
-
-
-def read_exact(response, size):
-    chunks = []; remaining = size
-    while remaining:
-        chunk = response.read(remaining)
-        if not chunk:
-            raise RuntimeError('Truncated local app response')
-        chunks.append(chunk); remaining -= len(chunk)
-    return b''.join(chunks)
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise RuntimeError('Local app redirect refused')
-
-
-def local_open(request, timeout):
-    # Never forward the local app credential through a proxy or redirect.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    return opener.open(request, timeout=timeout)
 
 
 def run(args, timeout=10):
@@ -146,146 +124,81 @@ def resolve_sender_side(c, to, from_chat, from_side=None):
     raise ValueError('Specify --from-side when more than two sides are configured')
 
 
-class Antigravity:
-    def __init__(self):
-        # Only inspect sockets owned by the installed app's language server.
-        processes = run(['ps', '-axo', 'pid=,comm='])
-        ids = [line.strip().split(None, 1)[0] for line in processes.splitlines()
-               if line.strip().endswith('/Antigravity.app/Contents/Resources/bin/language_server')]
-        if not ids:
-            raise RuntimeError('Antigravity is not running')
-        sockets = run(['lsof', '-nP', '-a', '-p', ','.join(ids), '-iTCP', '-sTCP:LISTEN', '-Fn'])
-        ports = sorted(set(re.findall(r'^n127\.0\.0\.1:(\d+)$', sockets, re.M)))
-        matches = []
-        for port in ports:
-            base = 'http://127.0.0.1:' + port
+def _clean_chat_name(value):
+    if not isinstance(value, str):
+        return None
+    cleaned = ' '.join(value.replace('[', ' ').replace(']', ' ').split()).strip()
+    return cleaned[:120] if cleaned else None
+
+
+def chat_name(side, chat):
+    """Read-only lookup of a local Codex or Antigravity session title; returns None on failure."""
+    if not chat or not UUID.fullmatch(str(chat)):
+        return None
+    home = Path.home()
+    if side == 'codex':
+        db_path = home / '.codex/state_5.sqlite'
+        if db_path.is_file():
             try:
-                with local_open(base + '/', timeout=2) as r:
-                    html = r.read(32768).decode('utf-8')
-                m = re.search(r'window\.__APP_CONFIG__\s*=\s*(\{[^<]+?\});', html)
-                app = json.loads(m[1]) if m else {}
-                if app.get('productName') == 'antigravity' and app.get('csrfToken'):
-                    matches.append((base, app))
-            except (OSError, ValueError):
-                continue
-        if len(matches) != 1:
-            raise RuntimeError('Expected exactly one running Antigravity backend; no UI fallback')
-        self.base, app = matches[0]
-        self.version = app.get('appVersion')
-        self._csrf = app['csrfToken']  # Ephemeral, never persisted or printed.
-
-    def call(self, method, payload):
-        req = urllib.request.Request(self.base + SERVICE + method,
-              data=json.dumps(payload).encode(), headers={
-                  'Content-Type': 'application/json', 'Connect-Protocol-Version': '1',
-                  'x-codeium-csrf-token': self._csrf})
-        with local_open(req, timeout=15) as response:
-            raw = response.read(MAX_RESPONSE + 1)
-        if len(raw) > MAX_RESPONSE:
-            raise ResponseTooLarge('Single app response exceeds safety limit; no full-history fallback')
-        self.bytes_read = getattr(self, 'bytes_read', 0) + len(raw)
-        return json.loads(raw)
-
-    def page(self, chat, start, end=None):
-        bounds = {'startIndex': start}
-        if end is not None:
-            bounds['endIndexExclusive'] = end
-        payload = {'conversationId': chat, 'subscriberId': str(uuid.uuid4()),
-                   'initialStepsPageBounds': bounds,
-                   'initialGeneratorMetadatasPageBounds': {'startIndex': -1},
-                   'initialExecutorMetadatasPageBounds': {'startIndex': 0, 'endIndexExclusive': 0},
-                   'trajectoryVerbosity': 2, 'disableRehydration': True}
-        data = json.dumps(payload).encode()
-        req = urllib.request.Request(self.base + SERVICE + 'StreamAgentStateUpdates',
-              data=b'\x00' + len(data).to_bytes(4, 'big') + data, headers={
-                  'Content-Type': 'application/connect+json', 'Connect-Protocol-Version': '1',
-                  'x-codeium-csrf-token': self._csrf})
-        # Read the initial bounded UI snapshot, then close the subscription immediately.
-        with local_open(req, timeout=15) as response:
-            for _ in range(8):
-                header = read_exact(response, 5)
-                size = int.from_bytes(header[1:], 'big')
-                if size > MAX_RESPONSE:
-                    raise ResponseTooLarge('Single page exceeds safety limit')
-                raw = read_exact(response, size)
-                self.bytes_read = getattr(self, 'bytes_read', 0) + size + 5
-                if header[0] != 0:
-                    raise RuntimeError('Unsupported or ended local app stream; no resend')
-                update = json.loads(raw).get('update', {})
-                if update.get('conversationId') != chat:
-                    raise RuntimeError('Antigravity returned a different chat')
-                if 'stepsUpdate' in update.get('mainTrajectoryUpdate', {}):
-                    return update
-        raise RuntimeError('No initial conversation page received')
-
-    def read(self, chat, last=4, marker=None, require_config=False):
-        selected = {}; end = None; width = PAGE_STEPS; meta_count = 0; pages = 0
-        status = None; latest_user = None
-        while True:
-            start = -width if end is None else max(0, end - width)
+                with contextlib.closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=0.2)) as db:
+                    row = db.execute('SELECT name FROM threads WHERE id=?', (chat,)).fetchone()
+                name = _clean_chat_name(row[0] if row else None)
+                if name:
+                    return name
+            except sqlite3.Error:
+                pass
+        index_path = home / '.codex/session_index.jsonl'
+        if index_path.is_file():
             try:
-                page = self.page(chat, start, end)
-            except ResponseTooLarge:
-                if width == 1:
-                    raise ResponseTooLarge('One conversation step exceeds safety limit; no full-history fallback')
-                width = max(1, width // 2)
-                continue
-            pages += 1
-            main = page['mainTrajectoryUpdate']; part = main['stepsUpdate']
-            indices = part.get('indices', []); steps = part.get('steps', [])
-            total = part.get('totalLength', 0)
-            expected_start = max(0, total - width) if end is None else start
-            expected_end = total if end is None else min(end, total)
-            if indices != list(range(expected_start, expected_end)) or len(steps) != len(indices):
-                raise RuntimeError('Incomplete or shifted conversation page; retry read without resending')
-            if status is None:
-                status = page.get('status')
-                meta_count = main.get('generatorMetadatasUpdate', {}).get('totalLength', 0)
-            for index, step in zip(indices, steps):
-                if 'userInput' in step:
-                    v = step['userInput']
-                    selected[index] = {'userInput': {k: v[k] for k in ('items', 'userResponse') if k in v}}
-                    if latest_user is None or index > latest_user:
-                        latest_user = index
-                elif step.get('plannerResponse', {}).get('response'):
-                    selected[index] = {'plannerResponse': {'response': step['plannerResponse']['response']}}
-            ordered = sorted(selected)
-            snapshot = {'status': status, '_stepIndices': ordered,
-                        'trajectory': {'cascadeId': chat, 'steps': [selected[i] for i in ordered]}}
-            msgs = ag_messages(snapshot)
-            found = any(m['role'] == 'user' and marker in m['text'] for m in msgs) if marker else len(msgs) >= last
-            if (found and (not require_config or latest_user is not None)) or expected_start == 0:
-                break
-            if marker:
-                selected.clear()  # Older receipt scans retain only the current page.
-            end = expected_start
-        if require_config:
-            if latest_user is None:
-                raise RuntimeError('No user turn exists; refusing to invent a configuration')
-            turns = self.call('GetTrajectoryTurns', {'cascadeId': chat,
-                              'stepIndices': [latest_user], 'trajectoryVerbosity': 3}).get('turns', [])
-            exact = [t for t in turns if t.get('startStepIndex', 0) == latest_user]
-            if len(exact) != 1 or not exact[0].get('firstStep', {}).get('userInput', {}).get('userConfig'):
-                raise RuntimeError('Cannot preserve latest user configuration; refusing to send')
-            v = exact[0]['firstStep']['userInput']
-            selected[latest_user]['userInput'].update({k: v[k] for k in ('userConfig', 'userAgentSpec') if k in v})
-        if meta_count:
-            metadata = self.call('GetCascadeTrajectoryGeneratorMetadata', {
-                'cascadeId': chat, 'generatorMetadataOffset': max(0, meta_count - 4), 'includeMessages': False})
-            snapshot['trajectory']['generatorMetadata'] = metadata.get('generatorMetadata', [])
-        snapshot['_readStats'] = {'pages': pages, 'bytes': getattr(self, 'bytes_read', 0),
-                                  'totalSteps': total, 'retainedMessages': len(selected)}
-        return snapshot
+                for raw in reverse_lines(index_path):
+                    try:
+                        item = json.loads(raw)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if item.get('id') == chat:
+                        name = _clean_chat_name(item.get('thread_name'))
+                        if name:
+                            return name
+            except (OSError, ResponseTooLarge):
+                pass
+        return None
+    if side == 'antigravity':
+        db_path = home / '.gemini/antigravity/conversation_summaries.db'
+        if db_path.is_file():
+            try:
+                with contextlib.closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=0.2)) as db:
+                    row = db.execute('SELECT title FROM conversation_summaries WHERE conversation_id=?', (chat,)).fetchone()
+                return _clean_chat_name(row[0] if row else None)
+            except sqlite3.Error:
+                pass
+    return None
 
-    def send(self, chat, text, snapshot):
-        inputs = [s['userInput'] for s in snapshot['trajectory'].get('steps', []) if 'userInput' in s]
-        if not inputs or not inputs[-1].get('userConfig'):
-            raise RuntimeError('Cannot preserve existing chat configuration; refusing to send')
-        latest = inputs[-1]
-        payload = {'cascadeId': chat, 'items': [{'text': text}], 'cascadeConfig': latest['userConfig']}
-        if latest.get('userAgentSpec'):
-            payload['customAgentSpec'] = latest['userAgentSpec']
-        return self.call('SendUserCascadeMessage', payload)
+
+def attach_chat_names(receipt):
+    """Enrich a receipt copy with readable session titles when available."""
+    out = dict(receipt)
+    target_name = chat_name(out.get('to'), out.get('chat')) or out.get('chatName')
+    if target_name:
+        out['chatName'] = target_name
+    if out.get('reviewOwner'):
+        owner_name = chat_name('codex', out['reviewOwner']) or out.get('reviewOwnerName')
+        if owner_name:
+            out['reviewOwnerName'] = owner_name
+    if isinstance(out.get('replyTo'), dict):
+        reply_to = dict(out['replyTo'])
+        sender_name = chat_name(reply_to.get('side'), reply_to.get('chat')) or reply_to.get('chatName')
+        if sender_name:
+            reply_to['chatName'] = sender_name
+        out['replyTo'] = reply_to
+    return out
+
+
+def open_antigravity():
+    """Connect to the Antigravity-managed sidecar socket; fail closed if not running."""
+    import ag_sidecar
+    if not ag_sidecar.SOCKET.is_socket():
+        raise RuntimeError('Antigravity sidecar is not running; configure and enable the sidecar in ~/.gemini/config/config.json and restart Antigravity')
+    return ag_sidecar.Desktop()
 
 
 def ag_messages(snapshot):
@@ -296,6 +209,8 @@ def ag_messages(snapshot):
             v = step['userInput']
             text = v.get('userResponse') or '\n'.join(x.get('text', '') for x in v.get('items', []))
             out.append({'role': 'user', 'text': text, 'step': index})
+        elif 'sidecarMessage' in step:
+            out.append({'role': 'bridge', 'text': step['sidecarMessage'], 'step': index})
         elif 'plannerResponse' in step:
             text = step['plannerResponse'].get('response')
             if text:
@@ -304,6 +219,8 @@ def ag_messages(snapshot):
 
 
 def model_evidence(snapshot):
+    if '_modelEvidence' in snapshot:
+        return snapshot['_modelEvidence']
     rows = snapshot['trajectory'].get('generatorMetadata', [])
     for row in reversed(rows):
         m = row.get('chatModel', {})
@@ -587,7 +504,7 @@ def send_lock(timeout, error):
         yield
 
 
-def send(c, to, message, message_id, ag_factory=Antigravity, command=run, chat=None, from_chat=None, review=False,
+def send(c, to, message, message_id, ag_factory=None, command=run, chat=None, from_chat=None, review=False,
          from_side=None, claude_dispatch=dispatch_claude):
     """Idempotently deliver a message to an existing session and record a sanitized receipt."""
     if to not in SIDES:
@@ -611,7 +528,10 @@ def send(c, to, message, message_id, ag_factory=Antigravity, command=run, chat=N
     STATE.mkdir(mode=0o700, exist_ok=True)
     path = STATE / (message_id + '.json')
     marker = '[agent-bridge:' + message_id + ']'
-    header = marker + (f' [reply-to:{sender_side}:{from_chat}]' if from_chat else '')
+    sender_name = chat_name(sender_side, from_chat) if from_chat else None
+    header = (marker
+              + (f' [reply-to:{sender_side}:{from_chat}]' if from_chat else '')
+              + (f' [from-name:{sender_name}]' if sender_name else ''))
     reviewers = c.get('codex_review_chats', [c['codex']] if 'codex' in c else [])
     pooled = to == 'codex' and len(reviewers) > 1 and (chat is None or retired_target)
     with send_lock(3 if pooled else 0, f'Another bridge send is in progress; retry with the SAME ID {message_id}'):
@@ -624,15 +544,15 @@ def send(c, to, message, message_id, ag_factory=Antigravity, command=run, chat=N
         if prior:
             if prior['digest'] != digest:
                 raise ValueError('Message ID already belongs to different content or destination')
-            return prior  # Unknown outcomes never trigger automatic resends.
+            return attach_chat_names(prior)  # Unknown outcomes never trigger automatic resends.
         conventional_cr = (re.search(r'\b[0-9a-f]{40}\b', message) and
                            re.search(r'(?:请|申请|请求|please).{0,180}?(?:审查|复审|续审|终审|\bCR\b|review)', message[:600], re.I))
         transferable = pooled and from_chat is not None and (review or conventional_cr)
         text = (review_header(message_id, from_chat, sender_side) if transferable else header) + '\n' + message
         # 1. Preflight before marking this ID as dispatched: refuse nonexistent/empty/busy chats.
-        ag = ag_factory() if to == 'antigravity' else None
+        ag = (ag_factory or open_antigravity)() if to == 'antigravity' else None
         snapshot = ag.read(target_chat, require_config=True) if ag else None
-        if ag and any(marker in m['text'] for m in ag_messages(snapshot)):
+        if ag and any(m['role'] in ('user', 'bridge') and m['text'].startswith(marker) for m in ag_messages(snapshot)):
             raise RuntimeError('Marker already exists remotely; use receipt instead of resending')
         claude_cli = None
         claude_info = None
@@ -664,14 +584,15 @@ def send(c, to, message, message_id, ag_factory=Antigravity, command=run, chat=N
                 save(STATE / 'last-review-chat', target_chat)
             if transferable:
                 receipt['reviewOwner'] = target_chat
+            receipt = attach_chat_names(receipt)
             save(path, receipt)
             try:
                 if ag:
                     ag.send(target_chat, text, snapshot)
                     receipt['status'] = 'accepted'
-                    # 2. Confirm independently in the server's user-message history.
+                    # 2. Confirm independently in the native transcript history.
                     after = ag.read(target_chat)
-                    matches = [m for m in ag_messages(after) if m['role'] == 'user' and marker in m['text']]
+                    matches = [m for m in ag_messages(after) if m['role'] in ('user', 'bridge') and m['text'].startswith(marker)]
                     if matches:
                         receipt.update(status='confirmed', step=matches[-1]['step'])
                     receipt['modelEvidence'] = model_evidence(after)
@@ -716,18 +637,21 @@ def check_receipt(c, message_id):
         marker = '[agent-bridge:' + message_id + ']'
         recipient = r.get('reviewOwner', r['chat'])
         if r['to'] == 'antigravity':
-            msgs = ag_messages(Antigravity().read(r['chat'], marker=marker))
+            msgs = ag_messages(open_antigravity().read(r['chat'], marker=marker))
         elif r['to'] == 'claude':
             msgs = claude_messages(r['chat'], marker=marker)
         else:
             msgs = codex_messages(recipient, marker=marker)
-        found = [m for m in msgs if m['role'] == 'user' and marker in m['text']]
+        found = [m for m in msgs if m['role'] in ('user', 'bridge') and
+                 (m['text'].startswith(marker) if r['to'] == 'antigravity' else marker in m['text'])]
         if found:
             r['status'] = 'confirmed'
+            if r['to'] == 'antigravity':
+                r['step'] = found[-1]['step']
             if r.get('reviewOffer'):
                 r['confirmedChat'] = recipient
             save(path, r)
-        return r
+        return attach_chat_names(r)
 
 
 def pull_review(c, dest):
@@ -736,8 +660,12 @@ def pull_review(c, dest):
     loads = review_queue.snapshot(pool)
     if loads[dest]['archived'] or loads[dest]['queued'] != 0:
         return {'action': 'local_queue_or_unknown'}
-    peers = [chat for chat in pool if chat != dest and not loads[chat]['archived']
-             and loads[chat]['queued'] and loads[chat]['queued'] + (loads[chat]['active'] or 0) > 1]
+    peers = sorted(
+        (chat for chat in pool if chat != dest and not loads[chat]['archived']
+         and loads[chat]['queued'] and loads[chat]['queued'] + (loads[chat]['active'] or 0) > 1),
+        key=lambda chat: (loads[chat]['queued'] + (loads[chat]['active'] or 0), loads[chat]['queued']),
+        reverse=True,
+    )
     for source, item, text in review_queue.pending(peers) if peers else ():
         match = re.match(r'^\[agent-bridge:([a-f0-9-]{36})\]', text)
         if not match or not UUID.fullmatch(match[1]):
@@ -774,8 +702,18 @@ def pull_review(c, dest):
             r['reviewOwner'] = source
             r['status'] = previous_status
         r['reviewOffer']['sourceRemoved'] = deleted
+        r = attach_chat_names(r)
         save(path, r)
-        return {'action': 'pulled' if deleted else 'source_dequeued', 'id': mid, 'from': source, 'to': dest}
+        out = {'action': 'pulled' if deleted else 'source_dequeued', 'id': mid, 'from': source, 'to': dest}
+        from_name = chat_name('codex', source)
+        to_name = chat_name('codex', dest)
+        if from_name:
+            out['fromName'] = from_name
+        if to_name:
+            out['toName'] = to_name
+        if isinstance(r.get('replyTo'), dict):
+            out['replyTo'] = r['replyTo']
+        return out
     return {'action': 'no_work'}
 
 
@@ -788,12 +726,22 @@ def review_action(c, action, message_id, chat):
         if not UUID.fullmatch(message_id):
             raise ValueError('Invalid review message ID')
         path = STATE / (message_id + '.json')
-        r = json.loads(path.read_text())
+        r = attach_chat_names(json.loads(path.read_text()))
+
+        def review_result(kind, owner):
+            res = {'action': kind, 'owner': owner}
+            owner_name = chat_name('codex', owner) if owner else None
+            if owner_name:
+                res['ownerName'] = owner_name
+            if isinstance(r.get('replyTo'), dict):
+                res['replyTo'] = r['replyTo']
+            return res
+
         if r.get('reviewOwner') != chat or r.get('reviewFinished'):
-            return {'action': 'skip', 'owner': r.get('reviewOwner')}
+            return review_result('skip', r.get('reviewOwner'))
         if action == 'review-start':
             if r.get('reviewStarted'):
-                return {'action': 'already_started', 'owner': chat}
+                return review_result('already_started', chat)
             offer = r.get('reviewOffer', {})
             if offer.get('to') == chat and 'sourceRemoved' not in offer:
                 # The destination queue and owner were committed before a crash or lost delete response.
@@ -804,7 +752,7 @@ def review_action(c, action, message_id, chat):
                     offer['cleanup'] = 'unconfirmed'
             r['reviewStarted'] = time.time()
             save(path, r)
-            return {'action': 'start', 'owner': chat}
+            return review_result('start', chat)
         if not r.get('reviewStarted'):
             raise ValueError('This review has not started')
         r['reviewFinished'] = time.time()
@@ -842,9 +790,14 @@ def main():
         result = {'uiAutomation': False}
         if args.ag_chat is not None or 'antigravity' in c:
             ag_chat = resolve_chat(c, 'antigravity', args.ag_chat)
-            ag = Antigravity(); s = ag.read(ag_chat, last=1)
-            result['antigravity'] = {'version': ag.version, 'chat': ag_chat, 'status': s.get('status'),
-                                     'contextUsage': context_usage(s)}
+            ag = open_antigravity(); s = ag.read(ag_chat, last=1, require_config=True)
+            ag_info = {'version': ag.version, 'chat': ag_chat, 'status': s.get('status'),
+                       'contextUsage': context_usage(s),
+                       'transport': getattr(ag, 'transport', 'sidecar/agentapi')}
+            ag_name = chat_name('antigravity', ag_chat)
+            if ag_name:
+                ag_info['chatName'] = ag_name
+            result['antigravity'] = ag_info
             result['modelEvidence'] = model_evidence(s)
             result['readStats'] = s.get('_readStats')
         if args.codex_chat is not None or 'codex' in c:
@@ -855,8 +808,17 @@ def main():
             if args.codex_chat is not None and cx_chat != c.get('codex'):
                 codex_messages(cx_chat, last=1)
             reviewers = c.get('codex_review_chats', [c['codex']] if 'codex' in c else [cx_chat])
-            result['codex'] = {'chat': cx_chat, 'queueSupported': '--thread' in help_text,
-                               'reviewChats': reviewers, 'reviewLoad': review_queue.snapshot(reviewers)}
+            review_load = review_queue.snapshot(reviewers)
+            for reviewer_id, info in review_load.items():
+                reviewer_name = chat_name('codex', reviewer_id)
+                if reviewer_name:
+                    info['name'] = reviewer_name
+            cx_info = {'chat': cx_chat, 'queueSupported': '--thread' in help_text,
+                       'reviewChats': reviewers, 'reviewLoad': review_load}
+            cx_name = chat_name('codex', cx_chat)
+            if cx_name:
+                cx_info['chatName'] = cx_name
+            result['codex'] = cx_info
         if args.claude_chat is not None or 'claude' in c:
             cl_chat = resolve_chat(c, 'claude', args.claude_chat)
             cli = resolve_claude_cli(c)
@@ -864,13 +826,13 @@ def main():
             result['claude'] = {'chat': cl_chat, 'cli': cli, 'cwd': info['cwd'],
                                 'model': info['model'], 'busy': claude_busy(cl_chat)}
     elif args.action == 'model':
-        result = model_evidence(Antigravity().read(resolve_chat(c, 'antigravity', args.chat), last=1))
+        result = model_evidence(open_antigravity().read(resolve_chat(c, 'antigravity', args.chat), last=1))
     elif args.action == 'read':
         if not 1 <= args.last <= 20:
             raise ValueError('last must be 1..20')
         target_chat = resolve_chat(c, args.side, args.chat)
         if args.side == 'antigravity':
-            msgs = ag_messages(Antigravity().read(target_chat, last=args.last))
+            msgs = ag_messages(open_antigravity().read(target_chat, last=args.last))
         elif args.side == 'claude':
             msgs = claude_messages(target_chat, last=args.last)
         else:

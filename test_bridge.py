@@ -1,13 +1,16 @@
-"""Core unit tests for bridge.py idempotency, routing, fail-closed safety, and credential isolation."""
+"""Core unit tests for bridge.py sidecar fail-closed transport, idempotency, routing, session names, and credential isolation."""
+import contextlib
 import copy
 import fcntl
 import json
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
+import ag_sidecar
 import bridge
 
 MID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
@@ -40,9 +43,26 @@ class FakeAG:
         return {}
 
 
+class SidecarTransportTests(unittest.TestCase):
+    def test_missing_sidecar_socket_fails_closed_without_rpc_fallback(self):
+        self.assertFalse(hasattr(bridge, 'Antigravity'))
+        self.assertFalse(hasattr(bridge, 'local_open'))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ag_sidecar, 'SOCKET', Path(tmp) / 'ag.sock'):
+            with self.assertRaisesRegex(RuntimeError, 'Antigravity sidecar is not running'):
+                bridge.open_antigravity()
+
+    def test_sidecar_socket_opens_official_desktop_transport(self):
+        fake_desktop = object()
+        with patch.object(ag_sidecar, 'SOCKET') as sock, patch.object(ag_sidecar, 'Desktop', return_value=fake_desktop):
+            sock.is_socket.return_value = True
+            self.assertIs(bridge.open_antigravity(), fake_desktop)
+
+
 class Tests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.home = patch.object(Path, 'home', return_value=Path(self.tmp.name))
+        self.home.start()
         self.state = patch.object(bridge, 'STATE', Path(self.tmp.name))
         self.state.start()
         self.c = {'antigravity': CHAT, 'codex': '22222222-3333-4444-5555-666666666666', 'codex_cli': __file__}
@@ -50,6 +70,7 @@ class Tests(unittest.TestCase):
 
     def tearDown(self):
         self.state.stop()
+        self.home.stop()
         self.tmp.cleanup()
 
     def send(self, message='hello', side='antigravity', command=None):
@@ -87,7 +108,7 @@ class Tests(unittest.TestCase):
     def test_unknown_reconciles_from_user_history(self):
         self.ag.fail = True
         self.send()
-        with patch.object(bridge, 'Antigravity', return_value=self.ag):
+        with patch.object(bridge, 'open_antigravity', return_value=self.ag):
             self.assertEqual(bridge.check_receipt(self.c, MID)['status'], 'confirmed')
         self.assertEqual(self.ag.calls, 1)
 
@@ -268,18 +289,6 @@ class Tests(unittest.TestCase):
         self.ag.send = lambda chat, text, snapshot: self.ag.snapshot['trajectory']['steps'].append({'plannerResponse': {'response': text}})
         self.assertEqual(self.send()['status'], 'accepted')
 
-    def test_preserve_existing_config_and_agent(self):
-        ag = object.__new__(bridge.Antigravity); seen = []
-        ag.call = lambda method, payload: seen.append(payload)
-        ag.send(CHAT, 'hello', SNAPSHOT)
-        self.assertEqual(seen[0]['cascadeConfig'], SNAPSHOT['trajectory']['steps'][0]['userInput']['userConfig'])
-        self.assertEqual(seen[0]['customAgentSpec'], {'builtinAgent': 'keep'})
-
-    def test_no_config_fails_closed(self):
-        ag = object.__new__(bridge.Antigravity)
-        with self.assertRaises(RuntimeError):
-            ag.send(CHAT, 'hello', {'trajectory': {'steps': []}})
-
     def test_receipt_has_no_message_prompts_or_tokens(self):
         self.send('private-message')
         saved = (Path(self.tmp.name) / (MID + '.json')).read_text()
@@ -293,16 +302,22 @@ class Tests(unittest.TestCase):
                 self.send()
         self.assertEqual(self.ag.calls, 0)
 
-    def test_redirect_cannot_forward_local_credentials(self):
-        with self.assertRaises(RuntimeError):
-            bridge.NoRedirect().redirect_request(None, None, 302, '', {}, 'https://example.com')
+    def test_reverse_transcript_handles_unicode_chunks_and_partial_tail(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); path = root / (CHAT + '.jsonl')
 
-    def test_proxy_environment_is_ignored(self):
-        with patch.object(bridge.urllib.request, 'build_opener') as factory:
-            bridge.local_open('http://127.0.0.1:1234/', timeout=2)
-        handlers = factory.call_args.args
-        self.assertEqual(handlers[0].proxies, {})
-        self.assertIsInstance(handlers[1], bridge.NoRedirect)
+            def record(role, text, channel=None):
+                return json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': role,
+                    'channel': channel, 'content': [{'text': text}]}}, ensure_ascii=False).encode() + b'\n'
+
+            path.write_bytes(record('user', '古' * 25000) + record('assistant', 'PRIVATE', 'analysis')
+                             + record('user', 'receipt-marker') + record('assistant', 'final', 'final') + b'{unfinished')
+            with patch.object(bridge.Path, 'home', return_value=root), patch.object(bridge.Path, 'glob', return_value=[path]):
+                self.assertEqual(bridge.codex_messages(CHAT, last=2),
+                    [{'role': 'user', 'text': 'receipt-marker'}, {'role': 'assistant', 'text': 'final'}])
+                self.assertEqual(bridge.codex_messages(CHAT, marker='receipt-marker'),
+                    [{'role': 'user', 'text': 'receipt-marker'}])
+            self.assertEqual(len(list(bridge.reverse_lines(path))), 5)
 
     def test_model_evidence_excludes_prompt_and_reasoning(self):
         out = bridge.model_evidence(SNAPSHOT)
@@ -338,7 +353,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.ag.last_chat, caller)
         delivered = self.ag.snapshot['trajectory']['steps'][-1]['userInput']['items'][0]['text']
         self.assertIn(f'[agent-bridge:{MID}] [reply-to:codex:{sender}]', delivered)
-        with patch.object(bridge, 'Antigravity', return_value=self.ag):
+        with patch.object(bridge, 'open_antigravity', return_value=self.ag):
             self.assertEqual(bridge.check_receipt(self.c, MID)['chat'], caller)
 
     def test_invalid_or_missing_override_chat_fails_closed(self):
@@ -351,6 +366,36 @@ class Tests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 bridge.send(self.c, 'codex', 'hi', MID, command=lambda *a, **k: 'ok', chat=other_codex)
         self.assertEqual(self.ag.calls, 0)
+
+    def test_resolves_and_attaches_session_names_from_both_local_stores(self):
+        home = Path(self.tmp.name)
+        (home / '.codex').mkdir()
+        (home / '.gemini/antigravity').mkdir(parents=True)
+        cx1 = self.c['codex']
+        cx2 = '33333333-3333-4333-8333-333333333333'
+        with contextlib.closing(sqlite3.connect(home / '.codex/state_5.sqlite')) as db, db:
+            db.execute('CREATE TABLE threads(id TEXT, name TEXT)')
+            db.execute('INSERT INTO threads VALUES(?, ?)', (cx1, 'Code Review | Reviewer One'))
+        (home / '.codex/session_index.jsonl').write_text(
+            json.dumps({'id': cx2, 'thread_name': 'Old Name'}, ensure_ascii=False) + '\n'
+            + json.dumps({'id': cx2, 'thread_name': 'Code Review | Reviewer Two'}, ensure_ascii=False) + '\n',
+            encoding='utf-8',
+        )
+        with contextlib.closing(sqlite3.connect(home / '.gemini/antigravity/conversation_summaries.db')) as db, db:
+            db.execute('CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT)')
+            db.execute('INSERT INTO conversation_summaries VALUES(?, ?)', (CHAT, 'Feature Chat [Sub]'))
+        self.assertEqual(bridge.chat_name('codex', cx1), 'Code Review | Reviewer One')
+        self.assertEqual(bridge.chat_name('codex', cx2), 'Code Review | Reviewer Two')
+        self.assertEqual(bridge.chat_name('antigravity', CHAT), 'Feature Chat Sub')
+        out = bridge.send(self.c, 'antigravity', 'review done', MID, ag_factory=lambda: self.ag, chat=CHAT, from_chat=cx1)
+        self.assertEqual(out['chatName'], 'Feature Chat Sub')
+        self.assertEqual(out['replyTo'], {'side': 'codex', 'chat': cx1, 'chatName': 'Code Review | Reviewer One'})
+        delivered = self.ag.snapshot['trajectory']['steps'][-1]['userInput']['items'][0]['text']
+        self.assertIn(f'[agent-bridge:{MID}] [reply-to:codex:{cx1}] [from-name:Code Review | Reviewer One]', delivered)
+        with patch.object(bridge, 'open_antigravity', return_value=self.ag):
+            checked = bridge.check_receipt(self.c, MID)
+            self.assertEqual(checked['chatName'], 'Feature Chat Sub')
+            self.assertEqual(checked['replyTo']['chatName'], 'Code Review | Reviewer One')
 
 
 if __name__ == '__main__':

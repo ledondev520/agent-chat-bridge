@@ -183,6 +183,52 @@ elif r['method']=='thread/queue/delete':
             self.assertEqual(bridge.review_action(self.c, 'review-finish', other, B)['action'], 'skip')
             add.assert_called_once()
 
+    def test_three_reviewer_pool_balances_and_pulls_from_busiest_peer(self):
+        C = '66666666-6666-4666-8666-666666666666'
+        mid_a = '77777777-7777-4777-8777-777777777777'
+        mid_b = '88888888-8888-4888-8888-888888888888'
+        p = self.home / '.codex/sessions' / ('rollout-' + C + '_new.jsonl')
+        with closing(sqlite3.connect(self.home / '.codex/state_5.sqlite')) as db, db:
+            db.execute('INSERT INTO threads VALUES(?,?,0)', (C, str(p)))
+        p.write_text(json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'text': 'fixture'}]}}) + '\n')
+        self.event(C, 'task_complete')
+        c3 = {**self.c, 'codex_review_chats': [A, B, C]}
+        # Round-robin & lowest-load across 3 reviewers.
+        self.assertEqual(bridge.next_review_chat([A, B, C]), A)
+        bridge.save(bridge.STATE / 'last-review-chat', A)
+        self.assertEqual(bridge.next_review_chat([A, B, C]), B)
+        bridge.save(bridge.STATE / 'last-review-chat', B)
+        self.assertEqual(bridge.next_review_chat([A, B, C]), C)
+        # Put A at load 2 (active + 1 queued), B at load 3 (active + 2 queued), C idle -> C pulls from B first.
+        self.event(A, 'task_started')
+        self.event(B, 'task_started')
+        msg_a = 'Please review commit ' + ('a' * 40)
+        msg_b = 'Please review commit ' + ('b' * 40)
+        bridge.send(c3, 'codex', msg_a, mid_a, from_chat=AG, review=True,
+                    command=lambda args, **k: self.enqueue(args[3], args[5], 'item-a') or 'queued')
+        bridge.save(bridge.STATE / (mid_a + '.json'), {
+            **json.loads((bridge.STATE / (mid_a + '.json')).read_text()),
+            'chat': A, 'reviewOwner': A, 'digest': bridge.delivery_digest('codex', A, msg_a, AG),
+        })
+        with closing(sqlite3.connect(self.home / '.codex/queue_1.sqlite')) as db, db:
+            db.execute('DELETE FROM queued_items')
+        self.enqueue(A, bridge.review_header(mid_a, AG) + '\n' + msg_a, 'item-a')
+        self.enqueue(B, bridge.review_header(mid_b, AG) + '\n' + msg_b, 'item-b1')
+        self.enqueue(B, 'extra queued item on B', 'item-b2')
+        bridge.save(bridge.STATE / (mid_b + '.json'), {
+            'id': mid_b, 'to': 'codex', 'chat': B, 'reviewOwner': B, 'routing': 'review_pool',
+            'status': 'queued', 'replyTo': {'side': 'antigravity', 'chat': AG},
+            'digest': bridge.delivery_digest('codex', B, msg_b, AG),
+        })
+        with patch.object(review_queue, 'add_copy') as add, patch.object(review_queue, 'remove_original', return_value=True) as remove:
+            pulled = bridge.review_action(c3, 'review-pull', None, C)
+            self.assertEqual(pulled['action'], 'pulled')
+            self.assertEqual(pulled['from'], B)
+            self.assertEqual(pulled['to'], C)
+            self.assertEqual(pulled['id'], mid_b)
+            add.assert_called_once()
+            remove.assert_called_once_with(__file__, B, 'item-b1')
+
 
 if __name__ == '__main__':
     unittest.main()
