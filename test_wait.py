@@ -234,6 +234,36 @@ class WaitReplyTests(unittest.TestCase):
         self.assertEqual(out_ok['reply'], 'final claude answer')
         self.assertEqual(out_ok['status'], 'confirmed')
 
+        # TOCTOU regression: status file appears right as lock unlocks -> re-check succeeds instead of false failed!
+        (bridge.STATE / f'claude-run-{MID}.json').unlink()
+        def write_status_during_unlock(_):
+            bridge.save(bridge.STATE / f'claude-run-{MID}.json', {'exitCode': 0})
+            return False
+        with patch.object(bridge, 'claude_busy', side_effect=write_status_during_unlock):
+            out_race = bridge.wait_reply(self.c, MID, timeout=1.0, poll_interval=0.01)
+        self.assertEqual(out_race['waitStatus'], 'replied')
+        self.assertEqual(out_race['reply'], 'final claude answer')
+
+        # Deadline mid-scan regression: progress in chunk 1, final reply in chunk 2 -> expiring between chunks returns timeout, NOT progress!
+        transcript2 = self.home / '.claude/projects/-tmp-proj' / f'{CLAUDE}.jsonl'
+        transcript2.write_text('')
+        _append(transcript2, {'type': 'user', 'cwd': str(project), 'message': {'role': 'user', 'content': f'[agent-bridge:{MID2}]\ncheck'}})
+        _append(transcript2, {'type': 'assistant', 'cwd': str(project), 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'progress-only'}]}})
+        _append(transcript2, {'type': 'tool_result', 'cwd': str(project), 'content': 'p' * 70000})
+        _append(transcript2, {'type': 'assistant', 'cwd': str(project), 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'real-final-answer'}]}})
+        bridge.save(bridge.STATE / f'{MID2}.json', {'id': MID2, 'to': 'claude', 'chat': CLAUDE, 'status': 'dispatched', 'runStateTracked': True, 'digest': 'd'})
+        bridge.save(bridge.STATE / f'claude-run-{MID2}.json', {'exitCode': 0})
+        # First chunk check passes (t=100), second chunk check expires (t=200 >= deadline=101).
+        times = iter([100.0, 100.0, 200.0, 200.0, 200.0])
+        with patch.object(bridge.time, 'monotonic', side_effect=lambda: next(times, 200.0)):
+            out_mid = bridge.wait_reply(self.c, MID2, timeout=1.0, poll_interval=0.01)
+        self.assertEqual(out_mid['waitStatus'], 'timeout')
+        self.assertNotIn('reply', out_mid)
+        # Resuming with same ID without hitting deadline reads the real final answer.
+        out_resumed = bridge.wait_reply(self.c, MID2, timeout=1.0, poll_interval=0.01)
+        self.assertEqual(out_resumed['waitStatus'], 'replied')
+        self.assertEqual(out_resumed['reply'], 'real-final-answer')
+
     def test_antigravity_wait_marks_both_overlapping_requests_superseded_but_allows_sequential_turns(self):
         ag_log = self.home / '.gemini/antigravity/brain' / AG / '.system_generated/logs/transcript.jsonl'
         mid3 = '88888888-8888-4888-8888-888888888888'

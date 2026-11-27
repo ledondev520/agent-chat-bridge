@@ -603,6 +603,8 @@ def send(c, to, message, message_id, ag_factory=None, command=run, chat=None, fr
                        'status': 'dispatching', 'createdAt': time.time()}
             if ag_transport:
                 receipt['transport'] = ag_transport
+            if to == 'claude' and claude_dispatch is dispatch_claude:
+                receipt['runStateTracked'] = True
             if chat is not None and chat != target_chat:
                 receipt['requestedChat'] = chat
             if from_chat:
@@ -641,8 +643,6 @@ def send(c, to, message, message_id, ag_factory=None, command=run, chat=None, fr
                     pid = claude_dispatch(claude_cli, target_chat, claude_info['cwd'], text,
                                           permission_mode=c.get('claude_permission_mode'), lock_fd=claude_lock_fd)
                     receipt.update(status='dispatched', pid=pid)
-                    if claude_dispatch is dispatch_claude:
-                        receipt['runStateTracked'] = True
             except Exception as error:
                 receipt['status'] = 'unknown'
                 receipt['errorType'] = type(error).__name__
@@ -718,8 +718,9 @@ def _iter_new_lines(path, scan_state, deadline, chunk_size=65536):
     reset = bool(entry and not same_file)
     if not same_file:
         entry = {'dev': st.st_dev, 'ino': st.st_ino, 'offset': 0, 'size': 0, 'mtime': 0,
-                 'buf': bytearray(), 'oversize': False}
+                 'buf': bytearray(), 'oversize': False, 'eof': False}
         files[path] = entry
+    entry['eof'] = False
 
     def reader():
         reached_eof = False
@@ -764,6 +765,7 @@ def _iter_new_lines(path, scan_state, deadline, chunk_size=65536):
         except OSError:
             return
         finally:
+            entry['eof'] = reached_eof
             if reached_eof:
                 entry['size'] = st.st_size
                 entry['mtime'] = st.st_mtime_ns
@@ -869,23 +871,34 @@ def _codex_turn_reply(chat, marker, scan_state, deadline=None):
     return None
 
 
+def _read_claude_run_status(status_path):
+    if not status_path.is_file():
+        return None
+    rs = json.loads(status_path.read_text())
+    return 'failed' if (rs.get('error') or rs.get('exitCode') != 0) else 'ok'
+
+
 def _claude_turn_reply(chat, marker, message_id, require_run_state=False, deadline=None):
     status_path = STATE / f'claude-run-{message_id}.json'
-    if status_path.is_file():
-        rs = json.loads(status_path.read_text())
-        if rs.get('error') or rs.get('exitCode') != 0:
+    run_status = _read_claude_run_status(status_path)
+    if run_status is None:
+        if claude_busy(chat):
+            return None
+        # Re-read after observing unlock to avoid TOCTOU with _claude_run saving status before os.close(lock_fd).
+        run_status = _read_claude_run_status(status_path)
+        if run_status is None and require_run_state:
             return ('failed', None)
-    elif claude_busy(chat):
-        return None
-    elif require_run_state:
+    if run_status == 'failed':
         return ('failed', None)
     path = claude_transcript(chat)
     marker_bytes = marker.encode('utf-8')
     found = False
+    saw_turn_end = False
     last_assistant = None
-    lines, _ = _iter_new_lines(path, {}, deadline)
+    local_state = {}
+    lines, _ = _iter_new_lines(path, local_state, deadline)
     if lines is None:
-        return ('exited_without_reply', None)
+        return None
     for raw in lines:
         if not found and marker_bytes not in raw:
             continue
@@ -909,10 +922,12 @@ def _claude_turn_reply(chat, marker, message_id, require_run_state=False, deadli
                     found = True
                     last_assistant = None
             else:
+                saw_turn_end = True
                 break
         elif found:
             last_assistant = text
-    if deadline is not None and time.monotonic() >= deadline and not (found and last_assistant is not None):
+    reached_eof = bool(local_state.get('files', {}).get(path, {}).get('eof'))
+    if not saw_turn_end and not reached_eof:
         return None
     if not found or last_assistant is None:
         return ('exited_without_reply', None)
