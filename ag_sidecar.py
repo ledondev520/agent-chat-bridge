@@ -45,13 +45,9 @@ def handle_request(data):
     reply_to = receipt.get('replyTo') or {}
     sender = reply_to.get('chat')
     sender_side = reply_to.get('side')
-    expected_header = '[agent-bridge:' + mid + ']'
-    if sender:
-        if not sender_side:
-            raise ValueError('Pending bridge receipt missing sender side')
-        expected_header += f' [reply-to:{sender_side}:{sender}]'
-        if reply_to.get('chatName'):
-            expected_header += f" [from-name:{reply_to['chatName']}]"
+    if sender and not sender_side:
+        raise ValueError('Pending bridge receipt missing sender side')
+    expected_header = bridge.direct_header(mid, sender, sender_side, reply_to.get('chatName'))
     if (header != expected_header or receipt['id'] != mid or receipt['status'] != 'dispatching'
             or receipt['to'] != 'antigravity' or receipt['chat'] != chat
             or receipt['digest'] != bridge.delivery_digest('antigravity', chat, body, sender, sender_side)):
@@ -92,7 +88,7 @@ class Desktop:
         with Path('/Applications/Antigravity.app/Contents/Info.plist').open('rb') as info:
             self.version = plistlib.load(info)['CFBundleShortVersionString']
 
-    def read(self, chat, last=4, marker=None, require_config=False):
+    def read(self, chat, last=4, marker=None, require_config=False, allowed_roles=None):
         if not bridge.UUID.fullmatch(chat):
             raise ValueError('Invalid chat ID')
         if require_config:
@@ -113,14 +109,16 @@ class Desktop:
             content = row.get('content') or ''
             step = None
             if kind == 'USER_INPUT' and source == 'USER_EXPLICIT':
-                if content.startswith('<USER_REQUEST>') and '</USER_REQUEST>' in content:
-                    content = content.split('</USER_REQUEST>', 1)[0][len('<USER_REQUEST>'):].strip()
-                if not marker or content.startswith(marker):
-                    step = {'userInput': {'userResponse': content}}
+                if not allowed_roles or 'user' in allowed_roles:
+                    if content.startswith('<USER_REQUEST>') and '</USER_REQUEST>' in content:
+                        content = content.split('</USER_REQUEST>', 1)[0][len('<USER_REQUEST>'):].strip()
+                    if not marker or content.startswith(marker):
+                        step = {'userInput': {'userResponse': content}}
             elif kind == 'SYSTEM_MESSAGE' and source == 'SYSTEM':
-                delivery = NATIVE_MESSAGE.fullmatch(content)
-                if delivery and (not marker or delivery[1].startswith(marker)):
-                    step = {'sidecarMessage': delivery[1]}
+                if not allowed_roles or 'bridge' in allowed_roles:
+                    delivery = NATIVE_MESSAGE.fullmatch(content)
+                    if delivery and (not marker or delivery[1].startswith(marker)):
+                        step = {'sidecarMessage': delivery[1]}
             elif kind == 'PLANNER_RESPONSE' and source == 'MODEL':
                 if not model and row.get('model'):
                     model = row['model']

@@ -110,37 +110,89 @@ class WaitReplyTests(unittest.TestCase):
         self.assertEqual(out['confirmedChat'], CODEX_A)
         self.assertEqual(out['reply'], 'REAL-SOURCE-REVIEW')
 
-    def test_codex_wait_finds_split_historical_segment_and_handles_file_replacement(self):
-        # 1. Split rollout: current active segment is _new.jsonl, completed turn lives in older segment.
+    def test_codex_wait_unblocks_claimed_recovery_review_without_source_removed(self):
+        # Case 1: add_copy crashed, source A kept reviewOwner and ran review-start (no sourceRemoved).
+        bridge.save(bridge.STATE / f'{MID}.json', {
+            'id': MID, 'to': 'codex', 'chat': CODEX_A, 'reviewOwner': CODEX_A,
+            'reviewOffer': {'to': CODEX_B, 'sourceItem': 'i1'},
+            'reviewStarted': 1.0, 'routing': 'review_pool', 'status': 'queued', 'digest': 'd',
+        })
+        _append(self.codex_path, {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'text': f'[agent-bridge:{MID}]\nreview'}]}})
+        _append(self.codex_path, {'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': 'CLAIMED-BY-A'}})
+        out_a = bridge.wait_reply(self.c, MID, timeout=1.0, poll_interval=0.01)
+        self.assertEqual(out_a['waitStatus'], 'replied')
+        self.assertEqual(out_a['reply'], 'CLAIMED-BY-A')
+
+        # Case 2: remove_original crashed after owner swap to B, B claimed review-start (cleanup unconfirmed, no sourceRemoved).
+        bridge.save(bridge.STATE / f'{MID2}.json', {
+            'id': MID2, 'to': 'codex', 'chat': CODEX_A, 'reviewOwner': CODEX_B,
+            'reviewOffer': {'to': CODEX_B, 'sourceItem': 'i2', 'cleanup': 'unconfirmed'},
+            'reviewStarted': 1.0, 'routing': 'review_pool', 'status': 'queued', 'digest': 'd',
+        })
+        _append(self.codex_b_path, {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'text': f'[agent-bridge:{MID2}]\nreview'}]}})
+        _append(self.codex_b_path, {'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': 'CLAIMED-BY-B'}})
+        out_b = bridge.wait_reply(self.c, MID2, timeout=1.0, poll_interval=0.01)
+        self.assertEqual(out_b['waitStatus'], 'replied')
+        self.assertEqual(out_b['reply'], 'CLAIMED-BY-B')
+
+    def test_codex_wait_correlates_turn_across_split_segments_skips_oversize_and_caches_glob(self):
         codex_dir = self.home / '.codex'
         new_seg = self.home / f'.codex/sessions/2026/rollout-{CODEX_A}_new.jsonl'
-        _append(new_seg, {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'text': 'new segment'}]}})
+        # Marker + task_started live in older segment; task_complete with same turn_id lives in rotated active segment!
+        _append(self.codex_path, {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': 'turn-split'}})
+        _append(self.codex_path, {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'text': f'[agent-bridge:{MID}]\nsplit turn'}]}})
+        _append(new_seg, {'type': 'turn_context', 'payload': {'turn_id': 'turn-split'}})
+        _append(new_seg, {'type': 'event_msg', 'payload': {'type': 'task_complete', 'turn_id': 'turn-split', 'last_agent_message': 'CROSS-SEGMENT-OK'}})
         with contextlib.closing(sqlite3.connect(codex_dir / 'state_5.sqlite')) as db, db:
             db.execute('CREATE TABLE threads(id, rollout_path, archived)')
             db.execute('INSERT INTO threads VALUES(?,?,0)', (CODEX_A, str(new_seg)))
-        _append(self.codex_path, {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'text': f'[agent-bridge:{MID}]\nold seg'}]}})
-        _append(self.codex_path, {'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': 'FROM-OLD-SEGMENT'}})
         bridge.save(bridge.STATE / f'{MID}.json', {'id': MID, 'to': 'codex', 'chat': CODEX_A, 'status': 'queued', 'digest': 'd'})
         out = bridge.wait_reply(self.c, MID, timeout=1.0, poll_interval=0.01)
         self.assertEqual(out['waitStatus'], 'replied')
-        self.assertEqual(out['reply'], 'FROM-OLD-SEGMENT')
+        self.assertEqual(out['reply'], 'CROSS-SEGMENT-OK')
 
-        # 2. Same-path file replacement (new inode, larger size than old offset) resets scan cursor cleanly.
-        bridge.save(bridge.STATE / f'{MID2}.json', {'id': MID2, 'to': 'codex', 'chat': CODEX_B, 'status': 'queued', 'digest': 'd'})
+        # Bounded chunk reader skips lines > MAX_RESPONSE and assembles split writes; steady-state polls don't re-glob.
+        bridge.save(bridge.STATE / f'{MID2}.json', {'id': MID2, 'to': 'codex', 'chat': CODEX_A, 'status': 'queued', 'digest': 'd'})
+        part1 = json.dumps({'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'text': f'[agent-bridge:{MID2}]\nhi'}]}}).encode()
+        half = len(part1) // 2
+
+        def stream_chunks():
+            time.sleep(0.02)
+            with new_seg.open('ab') as f:
+                f.write(b'{"type":"noise","big":"' + b'x' * 3000 + b'"}\n')
+                f.write(part1[:half])
+            time.sleep(0.03)
+            with new_seg.open('ab') as f:
+                f.write(part1[half:] + b'\n')
+                f.write((json.dumps({'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': 'CHUNKED-OK'}}) + '\n').encode())
+
+        t = threading.Thread(target=stream_chunks)
+        t.start()
+        with patch.object(bridge, 'MAX_RESPONSE', 1024), \
+                patch.object(bridge, '_codex_transcript_paths', wraps=bridge._codex_transcript_paths) as enum_paths:
+            out2 = bridge.wait_reply(self.c, MID2, timeout=2.0, poll_interval=0.01)
+        t.join()
+        self.assertEqual(out2['waitStatus'], 'replied')
+        self.assertEqual(out2['reply'], 'CHUNKED-OK')
+        self.assertEqual(enum_paths.call_count, 1)
+
+        # Same-path file replacement (new inode, larger size than old offset) resets scan cursor cleanly.
+        mid3 = '77777777-7777-4777-8777-777777777777'
+        bridge.save(bridge.STATE / f'{mid3}.json', {'id': mid3, 'to': 'codex', 'chat': CODEX_B, 'status': 'queued', 'digest': 'd'})
 
         def replace_file():
             time.sleep(0.03)
             tmp = self.codex_b_path.with_suffix('.tmp')
-            _append(tmp, {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'text': f'[agent-bridge:{MID2}]\nreplaced'}]}})
+            _append(tmp, {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'text': f'[agent-bridge:{mid3}]\nreplaced'}]}})
             _append(tmp, {'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': 'AFTER-REPLACE'}})
             os.replace(tmp, self.codex_b_path)
 
         t = threading.Thread(target=replace_file)
         t.start()
-        out2 = bridge.wait_reply(self.c, MID2, timeout=2.0, poll_interval=0.01)
+        out3 = bridge.wait_reply(self.c, mid3, timeout=2.0, poll_interval=0.01)
         t.join()
-        self.assertEqual(out2['waitStatus'], 'replied')
-        self.assertEqual(out2['reply'], 'AFTER-REPLACE')
+        self.assertEqual(out3['waitStatus'], 'replied')
+        self.assertEqual(out3['reply'], 'AFTER-REPLACE')
 
     def test_codex_wait_timeout_returns_structured_status(self):
         bridge.send(self.c, 'codex', 'slow task', MID, command=lambda *a, **k: 'queued')
@@ -163,6 +215,16 @@ class WaitReplyTests(unittest.TestCase):
         self.assertEqual(out_fail['waitStatus'], 'failed')
         self.assertNotIn('reply', out_fail)
 
+        # Tracked Claude receipt missing run-state file after unlock (e.g., SIGKILL / write failure) must also report failed.
+        (bridge.STATE / f'claude-run-{MID}.json').unlink()
+        bridge.save(bridge.STATE / f'{MID}.json', {
+            'id': MID, 'to': 'claude', 'chat': CLAUDE, 'status': 'dispatched', 'runStateTracked': True, 'digest': 'd',
+        })
+        with patch.object(bridge, 'claude_busy', return_value=False):
+            out_killed = bridge.wait_reply(self.c, MID, timeout=1.0, poll_interval=0.01)
+        self.assertEqual(out_killed['waitStatus'], 'failed')
+        self.assertNotIn('reply', out_killed)
+
         # Zero exit code returns final reply EVEN IF a newer turn currently holds the Claude session lock!
         _append(transcript, {'type': 'assistant', 'cwd': str(project), 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'final claude answer'}]}})
         bridge.save(bridge.STATE / f'claude-run-{MID}.json', {'exitCode': 0})
@@ -172,33 +234,38 @@ class WaitReplyTests(unittest.TestCase):
         self.assertEqual(out_ok['reply'], 'final claude answer')
         self.assertEqual(out_ok['status'], 'confirmed')
 
-    def test_antigravity_wait_returns_superseded_when_another_input_arrives_before_reply(self):
+    def test_antigravity_wait_marks_both_overlapping_requests_superseded_but_allows_sequential_turns(self):
         ag_log = self.home / '.gemini/antigravity/brain' / AG / '.system_generated/logs/transcript.jsonl'
+        mid3 = '88888888-8888-4888-8888-888888888888'
         env_a = ('Notice\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T06:00:00Z '
                  f'sender=system priority=MESSAGE_PRIORITY_HIGH content=[agent-bridge:{MID}]\nping A\n</SYSTEM_MESSAGE>')
         env_b = ('Notice\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T06:00:01Z '
                  f'sender=system priority=MESSAGE_PRIORITY_HIGH content=[agent-bridge:{MID2}]\nping B\n</SYSTEM_MESSAGE>')
+        env_c = ('Notice\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T06:00:05Z '
+                 f'sender=system priority=MESSAGE_PRIORITY_HIGH content=[agent-bridge:{mid3}]\nping C\n</SYSTEM_MESSAGE>')
         _append(ag_log, {'step_index': 0, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'content': env_a})
         _append(ag_log, {'step_index': 1, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'content': 'working...', 'tool_calls': [{'name': 'read'}]})
-        # B arrives before A emits a final reply -> attribution is ambiguous; must NOT return B's answer to A!
+        # B arrives while A is still open -> BOTH A and B have ambiguous ownership of step 3!
         _append(ag_log, {'step_index': 2, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'content': env_b})
-        _append(ag_log, {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'content': 'Answer to B'})
-        bridge.save(bridge.STATE / f'{MID}.json', {
-            'id': MID, 'to': 'antigravity', 'chat': AG, 'status': 'accepted',
-            'transport': 'sidecar/agentapi', 'digest': 'd',
-        })
+        _append(ag_log, {'step_index': 3, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'content': 'Blended or A answer'})
+        # After step 3 closes the open turn, sequential request C arrives cleanly and gets its own answer.
+        _append(ag_log, {'step_index': 4, 'source': 'SYSTEM', 'type': 'SYSTEM_MESSAGE', 'content': env_c})
+        _append(ag_log, {'step_index': 5, 'source': 'MODEL', 'type': 'PLANNER_RESPONSE', 'content': 'Clean answer to C'})
+
+        for mid_item in (MID, MID2, mid3):
+            bridge.save(bridge.STATE / f'{mid_item}.json', {
+                'id': mid_item, 'to': 'antigravity', 'chat': AG, 'status': 'accepted',
+                'transport': 'sidecar/agentapi', 'digest': 'd',
+            })
         out_a = bridge.wait_reply(self.c, MID, timeout=1.0, poll_interval=0.01)
+        out_b = bridge.wait_reply(self.c, MID2, timeout=1.0, poll_interval=0.01)
+        out_c = bridge.wait_reply(self.c, mid3, timeout=1.0, poll_interval=0.01)
         self.assertEqual(out_a['waitStatus'], 'superseded')
         self.assertNotIn('reply', out_a)
-
-        # Meanwhile B itself had no intervening input before step 3, so B receives its own reply cleanly.
-        bridge.save(bridge.STATE / f'{MID2}.json', {
-            'id': MID2, 'to': 'antigravity', 'chat': AG, 'status': 'accepted',
-            'transport': 'sidecar/agentapi', 'digest': 'd',
-        })
-        out_b = bridge.wait_reply(self.c, MID2, timeout=1.0, poll_interval=0.01)
-        self.assertEqual(out_b['waitStatus'], 'replied')
-        self.assertEqual(out_b['reply'], 'Answer to B')
+        self.assertEqual(out_b['waitStatus'], 'superseded')
+        self.assertNotIn('reply', out_b)
+        self.assertEqual(out_c['waitStatus'], 'replied')
+        self.assertEqual(out_c['reply'], 'Clean answer to C')
 
     def test_cli_validates_timeout_before_send_and_emits_waiting_id_on_stderr(self):
         for bad in ('0', '-5', 'nan', 'inf'):
