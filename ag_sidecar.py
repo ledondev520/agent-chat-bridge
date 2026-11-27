@@ -45,8 +45,15 @@ def handle_request(data):
     reply_to = receipt.get('replyTo') or {}
     sender = reply_to.get('chat')
     sender_side = reply_to.get('side')
-    if (receipt['id'] != mid or receipt['status'] != 'dispatching' or receipt['to'] != 'antigravity'
-            or receipt['chat'] != chat
+    expected_header = '[agent-bridge:' + mid + ']'
+    if sender:
+        if not sender_side:
+            raise ValueError('Pending bridge receipt missing sender side')
+        expected_header += f' [reply-to:{sender_side}:{sender}]'
+        if reply_to.get('chatName'):
+            expected_header += f" [from-name:{reply_to['chatName']}]"
+    if (header != expected_header or receipt['id'] != mid or receipt['status'] != 'dispatching'
+            or receipt['to'] != 'antigravity' or receipt['chat'] != chat
             or receipt['digest'] != bridge.delivery_digest('antigravity', chat, body, sender, sender_side)):
         raise ValueError('Message does not match its pending bridge receipt')
     call_agentapi(['send-message', chat, text])

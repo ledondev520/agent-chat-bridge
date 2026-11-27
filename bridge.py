@@ -11,6 +11,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -252,13 +253,12 @@ def context_usage(snapshot):
     return None
 
 
-def reverse_lines(path, stop_at=0):
+def reverse_lines(path):
     # Read only the necessary tail, without copying or caching the transcript.
     with path.open('rb') as f:
         f.seek(0, os.SEEK_END); position = f.tell(); pending = b''
-        floor = stop_at if 0 < stop_at <= position else 0
-        while position > floor:
-            size = min(65536, position - floor); position -= size; f.seek(position)
+        while position:
+            size = min(65536, position); position -= size; f.seek(position)
             parts = (f.read(size) + pending).split(b'\n')
             pending = parts[0]
             for line in reversed(parts[1:]):
@@ -268,19 +268,26 @@ def reverse_lines(path, stop_at=0):
                     yield line
             if len(pending) > MAX_RESPONSE:
                 raise ResponseTooLarge('One transcript record exceeds safety limit')
-        if pending and floor == 0:
+        if pending:
             yield pending
 
 
-def codex_messages(chat, last=4, marker=None):
+def _codex_transcript_paths(chat, include_older=False):
     root = Path.home() / '.codex/sessions'
     active = review_queue.current_transcript(chat)
     paths = [active] if active else list(root.glob('**/*-' + chat + '.jsonl'))
-    if not paths or not active and len(paths) != 1:
-        raise RuntimeError('Expected a local Codex transcript')
-    if marker:
+    if not paths or (not active and len(paths) != 1):
+        return []
+    if include_older:
         older = list(root.glob('**/*-' + chat + '_*.jsonl')) + list(root.glob('**/*-' + chat + '.jsonl'))
         paths.extend(p for p in older if p not in paths)
+    return [p for p in paths if p and p.is_file()]
+
+
+def codex_messages(chat, last=4, marker=None):
+    paths = _codex_transcript_paths(chat, include_older=bool(marker))
+    if not paths:
+        raise RuntimeError('Expected a local Codex transcript')
     for path in paths:
         result = transcript_messages(path, last, marker)
         if result or not marker:
@@ -305,7 +312,7 @@ def transcript_messages(path, last, marker):
             continue
         text = '\n'.join(x.get('text', '') for x in p.get('content', []))
         if marker:
-            if role == 'user' and marker in text:
+            if role == 'user' and text.startswith(marker):
                 return [{'role': role, 'text': text}]
         else:
             out.append({'role': role, 'text': text})
@@ -359,7 +366,7 @@ def claude_messages(chat, last=4, marker=None):
         if not text:
             continue
         if marker:
-            if role == 'user' and marker in text:
+            if role == 'user' and text.startswith(marker):
                 return [{'role': role, 'text': text}]
         else:
             out.append({'role': role, 'text': text})
@@ -425,6 +432,8 @@ def claude_busy(chat):
 
 def dispatch_claude(cli, chat, cwd, text, permission_mode=None, lock_fd=None):
     # Pass prompt via an unlinked 0600 file so message text never appears in ps argv or on disk.
+    mid = text.split(']', 1)[0].removeprefix('[agent-bridge:')
+    status_path = str(STATE / f'claude-run-{mid}.json')
     cmd = [cli, '--resume', chat, '-p', '--output-format', 'json']
     if permission_mode:
         cmd.extend(['--permission-mode', permission_mode])
@@ -433,7 +442,7 @@ def dispatch_claude(cli, chat, cwd, text, permission_mode=None, lock_fd=None):
         stdin_file.flush()
         stdin_file.seek(0)
         proc = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), '_claude-run', str(lock_fd), cwd, *cmd],
+            [sys.executable, str(Path(__file__).resolve()), '_claude-run', str(lock_fd), status_path, cwd, *cmd],
             stdin=stdin_file, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True, pass_fds=(lock_fd,),
         )
@@ -441,18 +450,27 @@ def dispatch_claude(cli, chat, cwd, text, permission_mode=None, lock_fd=None):
 
 
 def _claude_run(argv):
-    """Hold per-session flock without leaking it into claude or its tool subprocesses."""
+    """Hold per-session flock without leaking it into claude or its tool subprocesses, and persist sanitized exit state."""
     lock_fd = int(argv[0])
-    cwd = argv[1]
-    cmd = argv[2:]
+    status_path = Path(argv[1])
+    cwd = argv[2]
+    cmd = argv[3:]
     os.set_inheritable(lock_fd, False)
+    outcome = {'error': 'unknown'}
     try:
-        subprocess.run(cmd, cwd=cwd, stdin=sys.stdin.buffer,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=CLAUDE_RUN_TIMEOUT, check=False)
-    except (subprocess.TimeoutExpired, OSError):
-        pass
+        proc = subprocess.run(cmd, cwd=cwd, stdin=sys.stdin.buffer,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=CLAUDE_RUN_TIMEOUT, check=False)
+        outcome = {'exitCode': proc.returncode}
+    except subprocess.TimeoutExpired:
+        outcome = {'error': 'timeout'}
+    except OSError as exc:
+        outcome = {'error': type(exc).__name__}
     finally:
+        try:
+            save(status_path, outcome)
+        except OSError:
+            pass
         os.close(lock_fd)
 
 
@@ -552,8 +570,10 @@ def send(c, to, message, message_id, ag_factory=None, command=run, chat=None, fr
         text = (review_header(message_id, from_chat, sender_side) if transferable else header) + '\n' + message
         # 1. Preflight before marking this ID as dispatched: refuse nonexistent/empty/busy chats.
         ag = (ag_factory or open_antigravity)() if to == 'antigravity' else None
+        ag_transport = getattr(ag, 'transport', None) if ag else None
+        ag_roles = ('bridge',) if ag_transport == 'sidecar/agentapi' else ('user', 'bridge')
         snapshot = ag.read(target_chat, require_config=True) if ag else None
-        if ag and any(m['role'] in ('user', 'bridge') and m['text'].startswith(marker) for m in ag_messages(snapshot)):
+        if ag and any(m['role'] in ag_roles and m['text'].startswith(marker) for m in ag_messages(snapshot)):
             raise RuntimeError('Marker already exists remotely; use receipt instead of resending')
         claude_cli = None
         claude_info = None
@@ -576,10 +596,15 @@ def send(c, to, message, message_id, ag_factory=None, command=run, chat=None, fr
                     raise RuntimeError(f'Claude session {target_chat} is already running a bridge turn; retry with the SAME ID {message_id}')
             receipt = {'id': message_id, 'to': to, 'chat': target_chat, 'digest': digest,
                        'status': 'dispatching', 'createdAt': time.time()}
+            if ag_transport:
+                receipt['transport'] = ag_transport
             if chat is not None and chat != target_chat:
                 receipt['requestedChat'] = chat
             if from_chat:
-                receipt['replyTo'] = {'side': sender_side, 'chat': from_chat}
+                reply_to = {'side': sender_side, 'chat': from_chat}
+                if sender_name:
+                    reply_to['chatName'] = sender_name
+                receipt['replyTo'] = reply_to
             if pooled:
                 receipt['routing'] = 'review_pool'
                 save(STATE / 'last-review-chat', target_chat)
@@ -593,7 +618,7 @@ def send(c, to, message, message_id, ag_factory=None, command=run, chat=None, fr
                     receipt['status'] = 'accepted'
                     # 2. Confirm independently in the native transcript history.
                     after = ag.read(target_chat)
-                    matches = [m for m in ag_messages(after) if m['role'] in ('user', 'bridge') and m['text'].startswith(marker)]
+                    matches = [m for m in ag_messages(after) if m['role'] in ag_roles and m['text'].startswith(marker)]
                     if matches:
                         receipt.update(status='confirmed', step=matches[-1]['step'])
                     receipt['modelEvidence'] = model_evidence(after)
@@ -639,12 +664,14 @@ def check_receipt(c, message_id):
         recipient = r.get('reviewOwner', r['chat'])
         if r['to'] == 'antigravity':
             msgs = ag_messages(open_antigravity().read(r['chat'], marker=marker))
+            allowed_roles = ('bridge',) if r.get('transport') == 'sidecar/agentapi' else ('user', 'bridge')
         elif r['to'] == 'claude':
             msgs = claude_messages(r['chat'], marker=marker)
+            allowed_roles = ('user',)
         else:
             msgs = codex_messages(recipient, marker=marker)
-        found = [m for m in msgs if m['role'] in ('user', 'bridge') and
-                 (m['text'].startswith(marker) if r['to'] == 'antigravity' else marker in m['text'])]
+            allowed_roles = ('user',)
+        found = [m for m in msgs if m['role'] in allowed_roles and m['text'].startswith(marker)]
         if found:
             r['status'] = 'confirmed'
             if r['to'] == 'antigravity':
@@ -655,167 +682,221 @@ def check_receipt(c, message_id):
         return attach_chat_names(r)
 
 
-def _poll_file(path, scan_state):
-    st = path.stat()
+def _validate_timeout(timeout):
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('Wait timeout must be a finite positive number')
+
+
+def _iter_new_lines(path, scan_state, deadline, init_fields):
+    """Stream complete newly appended lines from path, resetting cleanly on file replacement or truncation."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None, None
     entry = scan_state.get(path)
-    if entry and entry['size'] == st.st_size and entry['mtime'] == st.st_mtime_ns:
-        return entry['floor'], True
-    same_file = bool(entry and st.st_size >= entry['size'])
-    floor = entry['floor'] if same_file else 0
-    scan_state[path] = {'size': st.st_size, 'mtime': st.st_mtime_ns, 'floor': floor,
-                        'found': entry['found'] if same_file else False}
-    return floor, False
+    same_file = bool(entry and entry['dev'] == st.st_dev and entry['ino'] == st.st_ino and st.st_size >= entry['offset'])
+    if same_file and st.st_size == entry['size'] and st.st_mtime_ns == entry['mtime']:
+        return entry, ()
+    if not same_file:
+        entry = {'dev': st.st_dev, 'ino': st.st_ino, 'offset': 0, 'size': 0, 'mtime': 0, **init_fields()}
+        scan_state[path] = entry
+
+    def reader():
+        reached_eof = False
+        try:
+            with path.open('rb') as f:
+                f.seek(entry['offset'])
+                count = 0
+                while True:
+                    if deadline is not None and (count & 255) == 0 and time.monotonic() >= deadline:
+                        return
+                    raw = f.readline()
+                    if not raw or not raw.endswith(b'\n'):
+                        reached_eof = True
+                        return
+                    entry['offset'] += len(raw)
+                    count += 1
+                    yield raw
+        except OSError:
+            return
+        finally:
+            if reached_eof:
+                entry['size'] = st.st_size
+                entry['mtime'] = st.st_mtime_ns
+
+    return entry, reader()
 
 
-def _update_poll(path, scan_state, found):
-    entry = scan_state[path]
-    if found:
-        entry['found'] = True
-    elif not entry['found']:
-        entry['floor'] = max(0, entry['size'] - 65536)
-
-
-def _codex_turn_reply(chat, marker, scan_state):
-    root = Path.home() / '.codex/sessions'
-    active = review_queue.current_transcript(chat)
-    paths = [active] if active else list(root.glob('**/*-' + chat + '.jsonl'))
-    if not paths:
-        return None
-    for path in paths:
-        if not path.is_file():
+def _codex_turn_reply(chat, marker, scan_state, deadline=None):
+    marker_bytes = marker.encode('utf-8')
+    for path in _codex_transcript_paths(chat, include_older=True):
+        entry, lines = _iter_new_lines(
+            path, scan_state, deadline,
+            lambda: {'found': False, 'current_turn_id': None, 'target_turn_id': None, 'last_final': None, 'result': None},
+        )
+        if lines is None:
             continue
-        floor, unchanged = _poll_file(path, scan_state)
-        if unchanged:
-            continue
-        events = []
-        found = False
-        for pos, line in enumerate(reverse_lines(path, stop_at=floor)):
-            try:
-                d = json.loads(line)
-            except (ValueError, UnicodeError):
-                if pos == 0:
+        if entry['result'] is not None:
+            return entry['result']
+        for raw in lines:
+            if not entry['found']:
+                if marker_bytes not in raw and b'"task_started"' not in raw and b'"turn_context"' not in raw:
                     continue
-                raise RuntimeError('Invalid transcript record')
+            else:
+                if (b'"task_complete"' not in raw and b'"turn_aborted"' not in raw and b'"task_aborted"' not in raw
+                        and b'"task_started"' not in raw and b'"turn_context"' not in raw
+                        and not (b'"response_item"' in raw and b'"assistant"' in raw)):
+                    continue
+            if len(raw) > MAX_RESPONSE:
+                continue
+            try:
+                d = json.loads(raw)
+            except (ValueError, UnicodeError):
+                continue
             kind = d.get('type')
             p = d.get('payload') or {}
+            if kind == 'turn_context':
+                if p.get('turn_id'):
+                    entry['current_turn_id'] = p['turn_id']
+                continue
             if kind == 'event_msg':
                 ev = p.get('type')
-                if ev in ('task_complete', 'turn_aborted', 'task_aborted'):
-                    events.append((ev, p.get('last_agent_message')))
-            elif kind == 'response_item' and p.get('type') == 'message':
+                if ev == 'task_started':
+                    if p.get('turn_id'):
+                        entry['current_turn_id'] = p['turn_id']
+                    continue
+                if entry['found'] and ev in ('task_complete', 'turn_aborted', 'task_aborted'):
+                    ev_tid = p.get('turn_id')
+                    target_tid = entry['target_turn_id']
+                    if target_tid and ev_tid and ev_tid != target_tid:
+                        continue
+                    if ev == 'task_complete':
+                        last_msg = p.get('last_agent_message')
+                        reply = last_msg if isinstance(last_msg, str) and last_msg else entry['last_final']
+                        entry['result'] = ('replied', reply) if reply else ('completed', None)
+                    else:
+                        entry['result'] = ('aborted', entry['last_final'])
+                    return entry['result']
+                continue
+            if kind == 'response_item' and p.get('type') == 'message':
                 role = p.get('role')
-                if role == 'user':
-                    text = '\n'.join(x.get('text', '') for x in p.get('content', []))
-                    if marker in text:
-                        found = True
-                        break
-                    events.append(('user', None))
-                elif role == 'assistant' and p.get('channel') in (None, 'final'):
-                    text = '\n'.join(x.get('text', '') for x in p.get('content', []))
-                    if text:
-                        events.append(('assistant', text))
-        _update_poll(path, scan_state, found)
-        if not found:
-            continue
-        last_assistant = None
-        for ev, payload in reversed(events):
-            if ev == 'assistant':
-                last_assistant = payload
-            elif ev == 'task_complete':
-                reply = last_assistant if last_assistant is not None else (payload or '')
-                return ('replied' if reply else 'completed', reply or None)
-            elif ev in ('turn_aborted', 'task_aborted'):
-                return ('aborted', last_assistant)
-            elif ev == 'user':
-                return ('replied', last_assistant) if last_assistant is not None else ('aborted', None)
-        return None
+                if not entry['found']:
+                    if role == 'user':
+                        text = '\n'.join(x.get('text', '') for x in p.get('content', []))
+                        if text.startswith(marker):
+                            entry['found'] = True
+                            entry['target_turn_id'] = entry['current_turn_id']
+                            entry['last_final'] = None
+                elif role == 'assistant':
+                    if entry['target_turn_id'] and entry['current_turn_id'] and entry['current_turn_id'] != entry['target_turn_id']:
+                        continue
+                    if p.get('channel') in (None, 'final') and p.get('phase') != 'commentary':
+                        text = '\n'.join(x.get('text', '') for x in p.get('content', []))
+                        if text:
+                            entry['last_final'] = text
     return None
 
 
-def _claude_turn_reply(chat, marker):
-    if claude_busy(chat):
+def _claude_turn_reply(chat, marker, message_id):
+    status_path = STATE / f'claude-run-{message_id}.json'
+    if status_path.is_file():
+        rs = json.loads(status_path.read_text())
+        if rs.get('error') or rs.get('exitCode') != 0:
+            return ('failed', None)
+    elif claude_busy(chat):
         return None
     path = claude_transcript(chat)
-    events = []
+    marker_bytes = marker.encode('utf-8')
     found = False
-    for pos, line in enumerate(reverse_lines(path)):
-        try:
-            d = json.loads(line)
-        except (ValueError, UnicodeError):
-            if pos == 0:
-                continue
-            raise RuntimeError('Invalid Claude transcript record')
-        if d.get('isMeta') or d.get('type') not in ('user', 'assistant'):
-            continue
-        m = d.get('message')
-        if not isinstance(m, dict) or m.get('role') != d.get('type'):
-            continue
-        text = _claude_text(m.get('content'))
-        if not text:
-            continue
-        if d['type'] == 'user':
-            if marker in text:
-                found = True
-                break
-            events.append(('user', None))
-        else:
-            events.append(('assistant', text))
-    if not found:
-        return ('exited_without_reply', None)
     last_assistant = None
-    for ev, text in reversed(events):
-        if ev == 'assistant':
-            last_assistant = text
-        elif ev == 'user':
-            break
-    return ('replied', last_assistant) if last_assistant is not None else ('exited_without_reply', None)
-
-
-def _ag_turn_reply(chat, marker, scan_state):
-    path = Path.home() / '.gemini/antigravity/brain' / chat / '.system_generated/logs/transcript.jsonl'
-    if not path.is_file():
-        return None
-    floor, unchanged = _poll_file(path, scan_state)
-    if unchanged:
-        return None
-    import ag_sidecar
-    events = []
-    found = False
-    for pos, line in enumerate(reverse_lines(path, stop_at=floor)):
-        try:
-            row = json.loads(line)
-        except (ValueError, UnicodeError):
-            if pos == 0:
+    with path.open('rb') as f:
+        for raw in f:
+            if not raw.endswith(b'\n') or len(raw) > MAX_RESPONSE:
                 continue
-            raise RuntimeError('Invalid Antigravity transcript record')
+            if not found and marker_bytes not in raw:
+                continue
+            if found and b'"assistant"' not in raw and b'"user"' not in raw:
+                continue
+            try:
+                d = json.loads(raw)
+            except (ValueError, UnicodeError):
+                continue
+            if d.get('isMeta') or d.get('type') not in ('user', 'assistant'):
+                continue
+            m = d.get('message')
+            if not isinstance(m, dict) or m.get('role') != d.get('type'):
+                continue
+            text = _claude_text(m.get('content'))
+            if not text:
+                continue
+            if d['type'] == 'user':
+                if not found:
+                    if text.startswith(marker):
+                        found = True
+                        last_assistant = None
+                else:
+                    break
+            elif found:
+                last_assistant = text
+    if not found or last_assistant is None:
+        return ('exited_without_reply', None)
+    return ('replied', last_assistant)
+
+
+def _ag_turn_reply(chat, marker, scan_state, strict_bridge=False, deadline=None):
+    path = Path.home() / '.gemini/antigravity/brain' / chat / '.system_generated/logs/transcript.jsonl'
+    entry, lines = _iter_new_lines(path, scan_state, deadline, lambda: {'found': False, 'result': None})
+    if lines is None:
+        return None
+    if entry['result'] is not None:
+        return entry['result']
+    import ag_sidecar
+    marker_bytes = marker.encode('utf-8')
+    for raw in lines:
+        if not entry['found']:
+            if marker_bytes not in raw:
+                continue
+        elif b'"PLANNER_RESPONSE"' not in raw and b'"USER_INPUT"' not in raw and b'"SYSTEM_MESSAGE"' not in raw:
+            continue
+        if len(raw) > MAX_RESPONSE:
+            continue
+        try:
+            row = json.loads(raw)
+        except (ValueError, UnicodeError):
+            continue
         kind, source = row.get('type'), row.get('source')
         content = row.get('content') or ''
-        if kind == 'USER_INPUT' and source == 'USER_EXPLICIT':
-            if content.startswith('<USER_REQUEST>') and '</USER_REQUEST>' in content:
-                content = content.split('</USER_REQUEST>', 1)[0][len('<USER_REQUEST>'):].strip()
-            if content.startswith(marker):
-                found = True
-                break
+        if not entry['found']:
+            if kind == 'SYSTEM_MESSAGE' and source == 'SYSTEM':
+                delivery = ag_sidecar.NATIVE_MESSAGE.fullmatch(content)
+                if delivery and delivery[1].startswith(marker):
+                    entry['found'] = True
+            elif not strict_bridge and kind == 'USER_INPUT' and source == 'USER_EXPLICIT':
+                if content.startswith('<USER_REQUEST>') and '</USER_REQUEST>' in content:
+                    content = content.split('</USER_REQUEST>', 1)[0][len('<USER_REQUEST>'):].strip()
+                if content.startswith(marker):
+                    entry['found'] = True
+            continue
+        if kind == 'PLANNER_RESPONSE' and source == 'MODEL':
+            if content.strip() and not row.get('tool_calls'):
+                entry['result'] = ('replied', content)
+                return entry['result']
+        elif kind == 'USER_INPUT' and source == 'USER_EXPLICIT':
+            entry['result'] = ('superseded', None)
+            return entry['result']
         elif kind == 'SYSTEM_MESSAGE' and source == 'SYSTEM':
             delivery = ag_sidecar.NATIVE_MESSAGE.fullmatch(content)
-            if delivery and delivery[1].startswith(marker):
-                found = True
-                break
-        elif kind == 'PLANNER_RESPONSE' and source == 'MODEL':
-            if content.strip() and not row.get('tool_calls'):
-                events.append(content)
-    _update_poll(path, scan_state, found)
-    if not found or not events:
-        return None
-    return ('replied', events[-1])
+            if delivery and not delivery[1].startswith(marker):
+                entry['result'] = ('superseded', None)
+                return entry['result']
+    return None
 
 
 def wait_reply(c, message_id, timeout=CLAUDE_RUN_TIMEOUT, poll_interval=1.0):
     """Wait until the target session finishes its turn for message_id and return receipt + reply."""
     if not UUID.fullmatch(message_id):
         raise ValueError('Message ID must be a UUID')
-    if timeout <= 0:
-        raise ValueError('Wait timeout must be positive')
+    _validate_timeout(timeout)
     path = STATE / (message_id + '.json')
     if not path.is_file():
         raise RuntimeError(f'Receipt not found for {message_id}')
@@ -826,32 +907,44 @@ def wait_reply(c, message_id, timeout=CLAUDE_RUN_TIMEOUT, poll_interval=1.0):
     while True:
         r = json.loads(path.read_text())
         side = r['to']
+        offer = r.get('reviewOffer') or {}
+        transfer_inflight = bool(offer and 'sourceRemoved' not in offer)
         recipient = r.get('reviewOwner', r['chat'])
-        if side == 'codex':
-            outcome = _codex_turn_reply(recipient, marker, scan_state)
-        elif side == 'claude':
-            outcome = _claude_turn_reply(recipient, marker)
-        else:
-            outcome = _ag_turn_reply(recipient, marker, scan_state)
+        outcome = None
+        if not transfer_inflight:
+            if side == 'codex':
+                outcome = _codex_turn_reply(recipient, marker, scan_state, deadline=deadline)
+            elif side == 'claude':
+                outcome = _claude_turn_reply(recipient, marker, message_id)
+            else:
+                outcome = _ag_turn_reply(recipient, marker, scan_state,
+                                         strict_bridge=(r.get('transport') == 'sidecar/agentapi'),
+                                         deadline=deadline)
         if outcome is not None:
             wait_status, reply = outcome
-            if wait_status in ('replied', 'completed', 'aborted') and r.get('status') != 'confirmed':
-                try:
-                    with send_lock(2, 'Receipt lock busy'):
-                        latest = json.loads(path.read_text())
-                        latest['status'] = 'confirmed'
-                        if latest.get('reviewOffer'):
-                            latest['confirmedChat'] = latest.get('reviewOwner', latest['chat'])
-                        save(path, latest)
+            try:
+                with send_lock(2, 'Receipt lock busy'):
+                    latest = json.loads(path.read_text())
+                    latest_offer = latest.get('reviewOffer') or {}
+                    latest_owner = latest.get('reviewOwner', latest['chat'])
+                    if latest_owner != recipient or (latest_offer and 'sourceRemoved' not in latest_offer):
+                        outcome = None
+                    else:
+                        if wait_status in ('replied', 'completed', 'aborted') and latest.get('status') != 'confirmed':
+                            latest['status'] = 'confirmed'
+                            if latest_offer:
+                                latest['confirmedChat'] = recipient
+                            save(path, latest)
                         r = latest
-                except RuntimeError:
-                    pass
-            out = attach_chat_names(r)
-            out['waitStatus'] = wait_status
-            out['waitedSeconds'] = round(time.monotonic() - started, 2)
-            if reply is not None:
-                out['reply'] = reply
-            return out
+            except RuntimeError:
+                outcome = None
+            if outcome is not None:
+                out = attach_chat_names(r)
+                out['waitStatus'] = wait_status
+                out['waitedSeconds'] = round(time.monotonic() - started, 2)
+                if reply is not None:
+                    out['reply'] = reply
+                return out
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             out = attach_chat_names(r)
@@ -969,7 +1062,7 @@ def review_action(c, action, message_id, chat):
 
 def main():
     """Parse CLI subcommands and print JSON results."""
-    if len(sys.argv) >= 5 and sys.argv[1] == '_claude-run':
+    if len(sys.argv) >= 6 and sys.argv[1] == '_claude-run':
         _claude_run(sys.argv[2:])
         return
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1055,6 +1148,8 @@ def main():
     elif args.action.startswith('review-'):
         result = review_action(c, args.action, getattr(args, 'id', None), os.environ.get('CODEX_THREAD_ID'))
     else:
+        if args.wait:
+            _validate_timeout(args.wait_timeout)
         text = args.file.read_text() if args.file else args.message
         result = send(c, args.to, text, args.id or str(uuid.uuid4()), chat=args.chat,
                       from_chat=args.from_chat, review=args.review, from_side=args.from_side)
@@ -1062,6 +1157,8 @@ def main():
             if result.get('status') == 'unknown':
                 result = dict(result, waitStatus='skipped')
             else:
+                print(json.dumps({'waiting': result['id'], 'to': result['to'], 'chat': result['chat']}, ensure_ascii=False),
+                      file=sys.stderr, flush=True)
                 result = wait_reply(c, result['id'], timeout=args.wait_timeout)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
