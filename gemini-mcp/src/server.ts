@@ -137,12 +137,18 @@ export async function createServer(
   let inFlightCalls = 0;
 
   app.get("/healthz", (_req, res) => {
+    const runningTasks = bridge.activeTaskCount();
+    const runningExecutions = codeMode ? codeMode.activeExecutionCount() : 0;
     res.json({
       ok: true,
+      pid: process.pid,
       name: "devspace-agy-bridge",
       version: DEVSPACE_VERSION,
       activeSessions: bridge.activeSessionCount(),
       inFlightCalls,
+      runningTasks,
+      runningExecutions,
+      idleForReload: inFlightCalls === 0 && runningTasks === 0 && runningExecutions === 0,
       skillsCount: discoveredSkills.length,
       codeMode: Boolean(codeMode),
       bridgeInbox: Boolean(bridgeInbox),

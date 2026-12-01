@@ -393,4 +393,242 @@ if (args[0] === "wait") {
     },
   });
   assert.match((envCheck.content as Array<{ text: string }>)[0]!.text, /gemini-web/);
+
+  // 8. Backlog overflow on Client A's bound channel recommends channel="arch0421bu" (never "*")
+  //    so Client B's unrelated channel stays untouched.
+  const otherChUuid = channelNameToUuid("other-tab").uuid;
+  await appendFile(
+    join(inboxDir, `${otherChUuid}.jsonl`),
+    JSON.stringify({
+      id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+      ts: Date.now() / 1000,
+      role: "user",
+      fromSide: "codex",
+      fromChat: "22222222-2222-4222-8222-222222222222",
+      fromName: "Codex Reviewer 1",
+      text: "[agent-bridge:eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee]\nPrivate reply for other-tab",
+    }) + "\n",
+    "utf8",
+  );
+  for (let i = 1; i <= 6; i += 1) {
+    await appendFile(
+      join(inboxDir, `${chUuid}.jsonl`),
+      JSON.stringify({
+        id: `ffffffff-ffff-4fff-8fff-fffffffffff${i}`,
+        ts: Date.now() / 1000 + i * 0.001,
+        role: "user",
+        fromSide: "codex",
+        fromChat: "22222222-2222-4222-8222-222222222222",
+        fromName: "Codex Reviewer 1",
+        text: `[agent-bridge:ffffffff-ffff-4fff-8fff-fffffffffff${i}]\nBacklog item ${i}`,
+      }) + "\n",
+      "utf8",
+    );
+  }
+  const overflowRead = await client.callTool({
+    name: "read_file",
+    arguments: { Path: sampleFile },
+  });
+  const overflowText = (overflowRead.content as Array<{ text: string }>)[0]!.text;
+  assert.match(overflowText, /Backlog item 5/);
+  assert.match(overflowText, /bridge_wait\(channel="arch0421bu", wait_ms=0\)/);
+  assert.doesNotMatch(overflowText, /channel="\*"/);
+  assert.doesNotMatch(overflowText, /Private reply for other-tab/);
+
+  // Drain item 6 on Client A and confirm Client B still receives its private message cleanly.
+  const restA = await client.callTool({
+    name: "bridge_wait",
+    arguments: { channel: "arch0421bu", wait_ms: 0 },
+  });
+  assert.match((restA.content as Array<{ text: string }>)[0]!.text, /Backlog item 6/);
+  const inboxB = await clientB.callTool({
+    name: "bridge_wait",
+    arguments: { channel: "other-tab", wait_ms: 0 },
+  });
+  assert.match((inboxB.content as Array<{ text: string }>)[0]!.text, /Private reply for other-tab/);
+
+  // Stateless idle hint dedupes without advancing the SQLite cursor.
+  await appendFile(
+    join(inboxDir, `${otherChUuid}.jsonl`),
+    JSON.stringify({
+      id: "99999999-9999-4999-8999-999999999999",
+      ts: Date.now() / 1000,
+      role: "user",
+      fromSide: "codex",
+      fromChat: "22222222-2222-4222-8222-222222222222",
+      fromName: "Codex Reviewer 1",
+      text: "[agent-bridge:99999999-9999-4999-8999-999999999999]\nStateless hint check",
+    }) + "\n",
+    "utf8",
+  );
+  assert.match(inbox.drainIdleUnreadNotices(), /Unread reply waiting/);
+  assert.equal(inbox.drainIdleUnreadNotices(), "");
+  const stillUnread = await clientB.callTool({
+    name: "bridge_wait",
+    arguments: { channel: "other-tab", wait_ms: 0 },
+  });
+  assert.match((stillUnread.content as Array<{ text: string }>)[0]!.text, /Stateless hint check/);
+
+  // 9. /healthz reports idleForReload=false while a background run_command is running or uncollected,
+  //    and flips back to true only after manage_task retrieves its result.
+  const bgRun = await client.callTool({
+    name: "run_command",
+    arguments: {
+      CommandLine: "sleep 0.8 && echo BG_DONE_OK",
+      WaitMsBeforeAsync: 500,
+      toolSummary: "Background command reload gate check",
+    },
+  });
+  const bgText = (bgRun.content as Array<{ text: string }>)[0]!.text;
+  const taskIdMatch = /task id:\s*([^\s]+)/i.exec(bgText);
+  assert.ok(taskIdMatch?.[1], `expected background task id in: ${bgText}`);
+  const bgTaskId = taskIdMatch[1];
+
+  const healthRunning = await (await fetch(`${baseUrl}/healthz`)).json() as Record<string, unknown>;
+  assert.equal(healthRunning.pid, process.pid);
+  assert.equal(healthRunning.idleForReload, false);
+  assert.ok(Number(healthRunning.runningTasks) >= 1);
+
+  // Even after the command finishes, uncollected background output keeps idleForReload=false.
+  await new Promise((r) => setTimeout(r, 1_100));
+  const healthUncollected = await (await fetch(`${baseUrl}/healthz`)).json() as Record<string, unknown>;
+  assert.equal(healthUncollected.idleForReload, false);
+
+  const collected = await client.callTool({
+    name: "manage_task",
+    arguments: { Action: "status", TaskId: bgTaskId },
+  });
+  assert.match((collected.content as Array<{ text: string }>)[0]!.text, /BG_DONE_OK/);
+
+  const healthIdle = await (await fetch(`${baseUrl}/healthz`)).json() as Record<string, unknown>;
+  assert.equal(healthIdle.runningTasks, 0);
+  assert.equal(healthIdle.idleForReload, true);
+});
+
+test("healthz idleForReload stays false while a Code Mode execute script is running or uncollected", async (t: TestContext) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-codemode-healthz-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateDir = join(root, "state");
+  const workspace = join(root, "workspace");
+  const agyHome = join(root, "agy-home");
+  await mkdir(workspace, { recursive: true });
+
+  const probe = (await import("node:http")).createServer();
+  await new Promise<void>((r) => probe.listen(0, "127.0.0.1", () => r()));
+  const port = (probe.address() as AddressInfo).port;
+  await new Promise<void>((r) => probe.close(() => r()));
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const serverConfig: ServerConfig = {
+    configDir: root,
+    stateDir,
+    host: "127.0.0.1",
+    port,
+    listenPort: port,
+    publicBaseUrl: baseUrl,
+    allowedHosts: ["127.0.0.1", "localhost"],
+    oauth: {
+      ownerToken: "test-owner-password-at-least-16-chars",
+      accessTokenTtlSeconds: 3600,
+      refreshTokenTtlSeconds: 86400,
+      refreshTokenGraceSeconds: 300,
+      scopes: ["devspace"],
+      allowedResourceUrls: [],
+      allowedRedirectHosts: ["localhost", "127.0.0.1"],
+    },
+    agy: {
+      bin: "/nonexistent/agy",
+      workspace,
+      agyHome,
+      modelId: "gemini-3.1-pro-preview",
+      wireProtocol: "genai",
+      holdMs: 3_000,
+      callTimeoutMs: 15_000,
+      maxTurnsPerSession: 80,
+      sessionIdleTtlMs: 600_000,
+      exposedTools: ["read_file", "run_command", "manage_task"],
+    },
+    skills: { enabled: false, paths: [] },
+    codeMode: { enabled: true },
+    ui: { enabled: false },
+    activity: { enabled: false, maxCalls: 10 },
+    logging: {
+      level: "error",
+      format: "json",
+      requests: false,
+      assets: false,
+      toolCalls: false,
+      shellCommands: false,
+      trustProxy: false,
+    },
+  };
+
+  const mcpUrl = new URL("/mcp", baseUrl);
+  const seedProvider = new SingleUserOAuthProvider(serverConfig.oauth, mcpUrl, stateDir);
+  const oauthClient = await seedProvider.clientsStore.registerClient!({
+    redirect_uris: ["http://127.0.0.1/callback"],
+    client_name: "CodeMode Healthz Test",
+  });
+  seedProvider["codes"].set("cm-code", {
+    clientId: oauthClient.client_id,
+    params: {
+      redirectUri: "http://127.0.0.1/callback",
+      codeChallenge: "c",
+      scopes: ["devspace"],
+      resource: mcpUrl,
+    },
+    expiresAtMs: Date.now() + 60_000,
+  });
+  const tokens = await seedProvider.exchangeAuthorizationCode(
+    oauthClient,
+    "cm-code",
+    undefined,
+    "http://127.0.0.1/callback",
+    mcpUrl,
+  );
+  seedProvider.close();
+
+  const running = await createServer(serverConfig, { bridgeInbox: false });
+  const httpServer = running.app.listen(port, "127.0.0.1");
+  await new Promise<void>((r) => httpServer.once("listening", () => r()));
+  t.after(async () => {
+    await new Promise<void>((r) => httpServer.close(() => r()));
+    await running.close();
+  });
+
+  const transport = new StreamableHTTPClientTransport(mcpUrl, {
+    requestInit: { headers: { Authorization: `Bearer ${tokens.access_token}` } },
+  });
+  const client = new Client({ name: "codemode-healthz", version: "1.0.0" });
+  await client.connect(transport);
+  t.after(() => client.close());
+
+  const execRes = await client.callTool({
+    name: "execute",
+    arguments: { code: "await sleep(900); return 'CM_DONE';", yield_time_ms: 500 },
+  });
+  const snap = JSON.parse((execRes.content as Array<{ text: string }>)[0]!.text) as Record<string, unknown>;
+  assert.equal(snap.status, "running");
+  const execId = String(snap.execution_id);
+
+  const healthRunning = await (await fetch(`${baseUrl}/healthz`)).json() as Record<string, unknown>;
+  assert.equal(healthRunning.idleForReload, false);
+  assert.equal(healthRunning.runningExecutions, 1);
+
+  // Even after the script completes, uncollected result keeps idleForReload=false until polled.
+  await new Promise((r) => setTimeout(r, 700));
+  const healthUncollected = await (await fetch(`${baseUrl}/healthz`)).json() as Record<string, unknown>;
+  assert.equal(healthUncollected.idleForReload, false);
+
+  const polled = await client.callTool({
+    name: "poll_execution",
+    arguments: { execution_id: execId, yield_time_ms: 1000 },
+  });
+  const doneSnap = JSON.parse((polled.content as Array<{ text: string }>)[0]!.text) as Record<string, unknown>;
+  assert.equal(doneSnap.status, "completed");
+  assert.equal(doneSnap.result, "CM_DONE");
+
+  const healthIdle = await (await fetch(`${baseUrl}/healthz`)).json() as Record<string, unknown>;
+  assert.equal(healthIdle.runningExecutions, 0);
+  assert.equal(healthIdle.idleForReload, true);
 });

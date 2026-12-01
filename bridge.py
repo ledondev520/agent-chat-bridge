@@ -1501,6 +1501,17 @@ def _update_lock_busy():
         return False
 
 
+GIT_ENV_STRIP = (
+    'GIT_DIR',
+    'GIT_WORK_TREE',
+    'GIT_INDEX_FILE',
+    'GIT_OBJECT_DIRECTORY',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+    'GIT_COMMON_DIR',
+    'GIT_PREFIX',
+)
+
+
 def _rebuild_gemini_mcp(install_deps=False):
     node_bin = _find_node()
     node_dir = str(Path(node_bin).parent)
@@ -1513,16 +1524,46 @@ def _rebuild_gemini_mcp(install_deps=False):
         proc = subprocess.run([pm, 'install'], cwd=GEMINI_MCP_DIR, env=env, capture_output=True, text=True, timeout=180)
         if proc.returncode != 0:
             raise RuntimeError((proc.stderr or proc.stdout or 'gemini-mcp install failed').strip()[-300:])
-    npm_bin = shutil.which('npm', path=env['PATH'])
-    if not npm_bin:
-        raise RuntimeError('npm is required to build gemini-mcp')
-    proc = subprocess.run([npm_bin, 'run', 'build'], cwd=GEMINI_MCP_DIR, env=env, capture_output=True, text=True, timeout=120)
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or 'gemini-mcp build failed').strip()[-300:])
+    tsc_js = GEMINI_MCP_DIR / 'node_modules/typescript/bin/tsc'
+    tsc_bin = GEMINI_MCP_DIR / 'node_modules/.bin/tsc'
+    if tsc_js.is_file():
+        tsc_cmd = [node_bin, str(tsc_js)]
+    elif tsc_bin.is_file():
+        tsc_cmd = [str(tsc_bin)]
+    else:
+        raise RuntimeError('typescript compiler not found in gemini-mcp/node_modules')
+    # Compile into a sibling staging dir first so a failed build never deletes or touches live dist/.
+    staging = GEMINI_MCP_DIR / f'.dist-staging-{os.getpid()}'
+    backup = GEMINI_MCP_DIR / f'.dist-backup-{os.getpid()}'
+    dist_dir = GEMINI_MCP_DIR / 'dist'
+    shutil.rmtree(staging, ignore_errors=True)
+    shutil.rmtree(backup, ignore_errors=True)
+    try:
+        proc = subprocess.run(
+            [*tsc_cmd, '-p', 'tsconfig.build.json', '--outDir', str(staging)],
+            cwd=GEMINI_MCP_DIR, env=env, capture_output=True, text=True, timeout=120,
+        )
+        if proc.returncode != 0 or not (staging / 'cli.js').is_file():
+            raise RuntimeError((proc.stderr or proc.stdout or 'gemini-mcp build failed').strip()[-300:])
+        moved_old = False
+        if dist_dir.exists():
+            os.replace(dist_dir, backup)
+            moved_old = True
+        try:
+            os.replace(staging, dist_dir)
+        except OSError:
+            if moved_old and backup.exists() and not dist_dir.exists():
+                os.replace(backup, dist_dir)
+            raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(backup, ignore_errors=True)
 
 
 def _run_git(args, timeout=20):
     env = os.environ.copy()
+    for key in GIT_ENV_STRIP:
+        env.pop(key, None)
     env['GIT_TERMINAL_PROMPT'] = '0'
     return subprocess.run(['git', *args], cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout, check=True).stdout
 
@@ -1542,6 +1583,9 @@ def update_repo(c=None, check_only=False, git_runner=None, rebuild_fn=None):
         except BlockingIOError:
             return {'status': 'busy', 'message': 'Another bridge update is already in progress'}
         try:
+            toplevel = Path(git_cmd(['rev-parse', '--show-toplevel'], timeout=5).strip()).resolve()
+            if toplevel != ROOT.resolve():
+                return {'status': 'skipped', 'reason': 'worktree_mismatch'}
             dirty = git_cmd(['status', '--porcelain', '--untracked-files=no'], timeout=10).strip()
             if dirty:
                 state = {**prev, 'status': 'dirty', 'lastCheckAt': now,
@@ -1557,12 +1601,48 @@ def update_repo(c=None, check_only=False, git_runner=None, rebuild_fn=None):
                          'commit': head[:12], 'lastCheckAt': now}
                 _save_update_state(state)
                 return state
+
+            pending_rebuild = bool(prev.get('pendingMcpRebuild'))
+            pending_install = bool(prev.get('pendingMcpInstall'))
             if head == upstream:
+                if pending_rebuild and (GEMINI_MCP_DIR / 'node_modules').is_dir():
+                    if check_only:
+                        state = {**prev, 'status': 'repair_needed', 'commit': head[:12], 'lastCheckAt': now}
+                        _save_update_state(state)
+                        return state
+                    try:
+                        (rebuild_fn or _rebuild_gemini_mcp)(install_deps=pending_install)
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                        state = {
+                            **prev,
+                            'status': 'partial',
+                            'commit': head[:12],
+                            'geminiMcpRebuilt': False,
+                            'pendingMcpRebuild': True,
+                            'pendingMcpInstall': pending_install,
+                            'geminiMcpBuildError': str(e)[:300],
+                            'lastCheckAt': now,
+                        }
+                        _save_update_state(state)
+                        return state
+                    state = {
+                        'status': 'updated',
+                        'from': prev.get('from', head[:12]),
+                        'commit': head[:12],
+                        'changedCount': prev.get('changedCount', 0),
+                        'geminiMcpRebuilt': True,
+                        'restartRequired': ['gemini-web'] if (GEMINI_MCP_DIR / 'dist/cli.js').is_file() else [],
+                        'lastCheckAt': now,
+                        'lastUpdateAt': now,
+                    }
+                    _save_update_state(state)
+                    return state
                 state = {**prev, 'status': 'up_to_date', 'commit': head[:12], 'lastCheckAt': now}
-                state.pop('error', None)
-                state.pop('message', None)
+                for stale in ('error', 'message', 'geminiMcpBuildError', 'pendingMcpRebuild', 'pendingMcpInstall'):
+                    state.pop(stale, None)
                 _save_update_state(state)
                 return state
+
             counts = git_cmd(['rev-list', '--left-right', '--count', f'{head}...{upstream}'], timeout=5).strip().split()
             ahead, behind = (int(counts[0]), int(counts[1])) if len(counts) == 2 else (0, 0)
             if ahead > 0:
@@ -1579,18 +1659,22 @@ def update_repo(c=None, check_only=False, git_runner=None, rebuild_fn=None):
             git_cmd(['merge', '--ff-only', '--quiet', upstream], timeout=20)
             changed = [line.strip() for line in git_cmd(['diff', '--name-only', head, upstream], timeout=10).splitlines() if line.strip()]
             mcp_changed = any(f.startswith('gemini-mcp/') for f in changed)
+            need_mcp_rebuild = mcp_changed or pending_rebuild
             sidecar_changed = 'ag_sidecar.py' in changed
+            deps_changed = pending_install or any(
+                f in ('gemini-mcp/package.json', 'gemini-mcp/package-lock.json', 'gemini-mcp/pnpm-lock.yaml')
+                for f in changed
+            )
             rebuilt = False
             build_error = None
-            if mcp_changed and (GEMINI_MCP_DIR / 'node_modules').is_dir():
-                deps_changed = any(f in ('gemini-mcp/package.json', 'gemini-mcp/package-lock.json', 'gemini-mcp/pnpm-lock.yaml') for f in changed)
+            if need_mcp_rebuild and (GEMINI_MCP_DIR / 'node_modules').is_dir():
                 try:
                     (rebuild_fn or _rebuild_gemini_mcp)(install_deps=deps_changed)
                     rebuilt = True
                 except (OSError, RuntimeError, subprocess.SubprocessError) as e:
                     build_error = str(e)[:300]
             restart_required = []
-            if mcp_changed and (GEMINI_MCP_DIR / 'dist/cli.js').is_file():
+            if rebuilt and (GEMINI_MCP_DIR / 'dist/cli.js').is_file():
                 restart_required.append('gemini-web')
             if sidecar_changed:
                 restart_required.append('antigravity-sidecar')
@@ -1606,6 +1690,8 @@ def update_repo(c=None, check_only=False, git_runner=None, rebuild_fn=None):
             }
             if build_error:
                 state['geminiMcpBuildError'] = build_error
+                state['pendingMcpRebuild'] = True
+                state['pendingMcpInstall'] = deps_changed
             _save_update_state(state)
             return state
         except (OSError, subprocess.SubprocessError, ValueError) as e:
@@ -1667,50 +1753,38 @@ def maybe_spawn_auto_update(c=None, spawner=None):
     return True
 
 
-def _devspace_healthz_target(env):
-    host, port = '127.0.0.1', 7676
-    cfg_dir_raw = env.get('DEVSPACE_CONFIG_DIR', '').strip()
-    candidates = [Path(cfg_dir_raw).expanduser()] if cfg_dir_raw else [
-        Path.home() / '.config/gemini-workspace',
-        Path.home() / '.devspace',
-    ]
-    for d in candidates:
-        for name in ('config.jsonc', 'config.json'):
-            cfg_file = d / name
-            if not cfg_file.is_file():
-                continue
-            try:
-                stripped = re.sub(r'(?m)^\s*//.*$', '', cfg_file.read_text(encoding='utf-8'))
-                data = json.loads(stripped)
-                srv = data.get('server') if isinstance(data.get('server'), dict) else data
-                if isinstance(srv.get('host'), str) and srv['host'].strip():
-                    host = srv['host'].strip()
-                if isinstance(srv.get('port'), int) and 1 <= srv['port'] <= 65535:
-                    port = srv['port']
-            except (OSError, ValueError):
-                pass
-            break
-    port_override = (env.get('DEVSPACE_LISTEN_PORT') or env.get('SYNREX_CORE_LISTEN_PORT') or '').strip()
-    if port_override.isdigit() and 1 <= int(port_override) <= 65535:
-        port = int(port_override)
-    if host in ('0.0.0.0', '::'):
-        host = '127.0.0.1'
-    return host, port
+def _read_runtime_target(runtime_file, expected_pid):
+    try:
+        data = json.loads(runtime_file.read_text(encoding='utf-8'))
+        if not isinstance(data, dict) or data.get('pid') != expected_pid:
+            return None
+        host = str(data.get('host') or '127.0.0.1').strip()
+        port = data.get('port')
+        if not isinstance(port, int) or not (1 <= port <= 65535):
+            return None
+        if host in ('0.0.0.0', '::'):
+            host = '127.0.0.1'
+        return host, port
+    except (OSError, ValueError):
+        return None
 
 
-def _wait_healthz_idle(host, port, timeout=60):
+def _is_healthz_idle(host, port, expected_pid=None):
+    """Fail-closed reload gate: returns True only when this exact instance confirms idleForReload."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     url = f'http://{host}:{port}/healthz'
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            with opener.open(url, timeout=2) as resp:
-                data = json.loads(resp.read().decode('utf-8'))
-            if int(data.get('inFlightCalls', 0)) <= 0:
-                return
-        except (OSError, ValueError, urllib.error.URLError):
-            return
-        time.sleep(1.0)
+    try:
+        with opener.open(url, timeout=2) as resp:
+            if getattr(resp, 'status', 200) != 200:
+                return False
+            data = json.loads(resp.read().decode('utf-8'))
+        if not isinstance(data, dict) or data.get('ok') is not True:
+            return False
+        if expected_pid is not None and data.get('pid') is not None and data.get('pid') != expected_pid:
+            return False
+        return data.get('idleForReload') is True
+    except (OSError, ValueError, urllib.error.URLError):
+        return False
 
 
 def _file_mtime(path):
@@ -1721,10 +1795,10 @@ def _file_mtime(path):
 
 
 def _serve_gemini_web_supervised(node_bin, cmd, env, extra_args):
-    """Run gemini-mcp serve with background auto-updates and graceful idle hot-reload."""
+    """Run gemini-mcp serve with background auto-updates and fail-closed idle hot-reload."""
     dist_cli = GEMINI_MCP_DIR / 'dist/cli.js'
     bridge_file = Path(__file__).resolve()
-    host, port = _devspace_healthz_target(env)
+    runtime_file = Path(tempfile.gettempdir()) / f'agent-chat-bridge-serve-{os.getpid()}.json'
     stop = False
     current_child = None
 
@@ -1740,56 +1814,66 @@ def _serve_gemini_web_supervised(node_bin, cmd, env, extra_args):
     signal.signal(signal.SIGTERM, handle_stop)
     signal.signal(signal.SIGINT, handle_stop)
 
-    while not stop:
-        launch_dist_mtime = _file_mtime(dist_cli)
-        launch_bridge_mtime = _file_mtime(bridge_file)
-        current_child = subprocess.Popen(cmd, cwd=GEMINI_MCP_DIR, env=env)
-        reload_reason = None
-
+    try:
         while not stop:
-            rc = current_child.poll()
-            if rc is not None:
-                return rc
-            try:
-                maybe_spawn_auto_update(_load_optional_config())
-            except OSError:
-                pass
-            now = time.time()
-            cur_bridge_mtime = _file_mtime(bridge_file)
-            cur_dist_mtime = _file_mtime(dist_cli)
-            if not _update_lock_busy() and dist_cli.is_file():
-                if cur_bridge_mtime > launch_bridge_mtime and now - cur_bridge_mtime >= 1.0:
-                    reload_reason = 'bridge'
-                    break
-                if cur_dist_mtime > launch_dist_mtime and now - cur_dist_mtime >= 1.0:
-                    reload_reason = 'mcp'
-                    break
-            time.sleep(2.0)
+            runtime_file.unlink(missing_ok=True)
+            child_env = {**env, 'DEVSPACE_RUNTIME_FILE': str(runtime_file)}
+            launch_dist_mtime = _file_mtime(dist_cli)
+            launch_bridge_mtime = _file_mtime(bridge_file)
+            current_child = subprocess.Popen(cmd, cwd=GEMINI_MCP_DIR, env=child_env)
+            pending_reload = None
 
-        if stop:
-            break
+            while not stop:
+                rc = current_child.poll()
+                if rc is not None:
+                    return rc
+                try:
+                    maybe_spawn_auto_update(_load_optional_config())
+                except OSError:
+                    pass
+                now = time.time()
+                cur_bridge_mtime = _file_mtime(bridge_file)
+                cur_dist_mtime = _file_mtime(dist_cli)
+                if not _update_lock_busy() and dist_cli.is_file():
+                    if cur_bridge_mtime > launch_bridge_mtime and now - cur_bridge_mtime >= 1.0:
+                        pending_reload = 'bridge'
+                    elif pending_reload != 'bridge' and cur_dist_mtime > launch_dist_mtime and now - cur_dist_mtime >= 1.0:
+                        pending_reload = 'mcp'
+                if pending_reload:
+                    target = _read_runtime_target(runtime_file, current_child.pid)
+                    if target is not None and _is_healthz_idle(target[0], target[1], current_child.pid):
+                        break
+                time.sleep(2.0)
 
-        _wait_healthz_idle(host, port, timeout=60)
-        if current_child.poll() is None:
+            if stop:
+                break
+
+            if current_child.poll() is None:
+                try:
+                    current_child.terminate()
+                    current_child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    current_child.kill()
+                    current_child.wait(timeout=5)
+                except OSError:
+                    pass
+
+            if stop:
+                break
+
+            if pending_reload == 'bridge':
+                runtime_file.unlink(missing_ok=True)
+                os.execvpe(sys.executable, [sys.executable, str(bridge_file), 'gemini-web', 'serve', *extra_args], os.environ)
+
+        if current_child is not None and current_child.poll() is None:
             try:
-                current_child.terminate()
                 current_child.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 current_child.kill()
                 current_child.wait(timeout=5)
-            except OSError:
-                pass
-
-        if reload_reason == 'bridge':
-            os.execvpe(sys.executable, [sys.executable, str(bridge_file), 'gemini-web', 'serve', *extra_args], os.environ)
-
-    if current_child is not None and current_child.poll() is None:
-        try:
-            current_child.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            current_child.kill()
-            current_child.wait(timeout=5)
-    return 0
+        return 0
+    finally:
+        runtime_file.unlink(missing_ok=True)
 
 
 def run_gemini_web(action, extra_args=()):
@@ -1837,6 +1921,7 @@ def run_gemini_web(action, extra_args=()):
     cmd = [node_bin, '--import', silence_import, str(dist_cli), action, *extra_list]
     if action == 'serve':
         if no_auto or not auto_update_enabled(_load_optional_config()):
+            env['AGENT_CHAT_BRIDGE_NO_AUTO_UPDATE'] = '1'
             os.chdir(GEMINI_MCP_DIR)
             os.execvpe(node_bin, cmd, env)
         return _serve_gemini_web_supervised(node_bin, cmd, env, extra_list)
@@ -1976,7 +2061,7 @@ def main():
         text = args.file.read_text() if args.file else args.message
         from_chat, from_side = args.from_chat, args.from_side
         auto_web_channel = None
-        if (args.to != 'gemini-web' and from_chat is None and from_side is None
+        if (args.to != 'gemini-web' and from_chat is None and from_side in (None, 'gemini-web')
                 and os.environ.get('AGENT_CHAT_BRIDGE_DEFAULT_FROM_SIDE', '').strip() == 'gemini-web'):
             ch_name, ch_uuid, ch_label = web_channel_uuid(default_web_channel_name())
             if ch_label:

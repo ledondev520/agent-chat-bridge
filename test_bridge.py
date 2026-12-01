@@ -574,6 +574,18 @@ class Tests(unittest.TestCase):
         channels = json.loads((bridge.STATE / 'web-inbox/channels.json').read_text(encoding='utf-8'))
         self.assertEqual(channels[uid], 'Gemini Web (arch0421bu)')
 
+        # Passing --from-side gemini-web without --from-chat also auto-attaches the channel.
+        captured.clear()
+        buf = io.StringIO()
+        with (patch.object(bridge, 'ROOT', Path(self.tmp.name)),
+              patch.object(bridge, 'send', side_effect=fake_send),
+              patch.dict(bridge.os.environ, env, clear=False),
+              patch.object(bridge.sys, 'argv', ['bridge.py', 'send', '--to', 'codex', '--from-side', 'gemini-web', '--message', 'side only']),
+              patch('sys.stdout', buf)):
+            bridge.main()
+        self.assertEqual(captured[0][3]['from_side'], 'gemini-web')
+        self.assertEqual(captured[0][3]['from_chat'], uid)
+
         # Explicit --from-chat is NOT overridden by the gemini-web env fallback.
         captured.clear()
         buf = io.StringIO()
@@ -662,6 +674,47 @@ class Tests(unittest.TestCase):
             self.assertEqual(rebuilds, [False, True])
             self.assertEqual(upd2['restartRequired'], ['gemini-web', 'antigravity-sidecar'])
 
+            # Failed gemini-mcp rebuild records partial + pendingMcpRebuild, omits gemini-web restart,
+            # keeps old dist/ untouched, flags repair_needed on --check, and repairs on same-SHA retry.
+            (work / 'gemini-mcp/src/server.ts').write_text('// v3-fail-then-recover\n', encoding='utf-8')
+            g(work, 'add', '.')
+            g(work, 'commit', '-m', 'v3b')
+            g(work, 'push', 'origin', 'HEAD')
+
+            def fail_once(install_deps=False):
+                raise RuntimeError('simulated tsc failure')
+
+            partial = bridge.update_repo(rebuild_fn=fail_once)
+            self.assertEqual(partial['status'], 'partial')
+            self.assertTrue(partial['pendingMcpRebuild'])
+            self.assertEqual(partial['restartRequired'], [])
+            self.assertEqual((clone / 'gemini-mcp/dist/cli.js').read_text(encoding='utf-8'), '// built\n')
+            self.assertEqual(bridge.update_repo(check_only=True)['status'], 'repair_needed')
+            repaired = bridge.update_repo(rebuild_fn=lambda install_deps=False: rebuilds.append(install_deps))
+            self.assertEqual(repaired['status'], 'updated')
+            self.assertTrue(repaired['geminiMcpRebuilt'])
+            self.assertEqual(repaired['restartRequired'], ['gemini-web'])
+            self.assertNotIn('pendingMcpRebuild', bridge.read_update_state())
+            self.assertEqual(bridge.update_repo()['status'], 'up_to_date')
+
+            # External GIT_DIR/GIT_WORK_TREE env vars must NOT redirect updates to another repo.
+            other_repo = base / 'unrelated-repo'
+            other_repo.mkdir()
+            g(other_repo, 'init')
+            (other_repo / 'note.txt').write_text('keep\n', encoding='utf-8')
+            g(other_repo, 'add', '.')
+            g(other_repo, 'commit', '-m', 'other')
+            other_head_before = g(other_repo, 'rev-parse', 'HEAD')
+            (work / 'bridge.py').write_text('# v3c\n', encoding='utf-8')
+            g(work, 'add', 'bridge.py')
+            g(work, 'commit', '-m', 'v3c')
+            g(work, 'push', 'origin', 'HEAD')
+            with patch.dict(bridge.os.environ, {'GIT_DIR': str(other_repo / '.git'), 'GIT_WORK_TREE': str(other_repo)}, clear=False):
+                isolated = bridge.update_repo()
+            self.assertEqual(isolated['status'], 'updated')
+            self.assertEqual((clone / 'bridge.py').read_text(encoding='utf-8'), '# v3c\n')
+            self.assertEqual(g(other_repo, 'rev-parse', 'HEAD'), other_head_before)
+
             # Diverged local branch fails closed safely.
             (clone / 'bridge.py').write_text('# local commit\n', encoding='utf-8')
             g(clone, 'add', 'bridge.py')
@@ -691,7 +744,7 @@ class Tests(unittest.TestCase):
         fake_mcp = Path(self.tmp.name) / 'gemini-mcp'
         (fake_mcp / 'dist').mkdir(parents=True)
         (fake_mcp / 'package.json').write_text('{}', encoding='utf-8')
-        (fake_mcp / 'dist/cli.js').write_text('', encoding='utf-8')
+        (fake_mcp / 'dist/cli.js').write_text('// live\n', encoding='utf-8')
         exec_calls = []
         with (patch.object(bridge, 'GEMINI_MCP_DIR', fake_mcp),
               patch.object(bridge, '_find_node', return_value='/usr/local/bin/node'),
@@ -700,16 +753,42 @@ class Tests(unittest.TestCase):
             bridge.run_gemini_web('serve', ['--no-auto-update'])
         self.assertEqual(len(exec_calls), 1)
         self.assertNotIn('--no-auto-update', exec_calls[0][1])
+        # Propagates opt-out env to child Node process so bridge_send cannot spawn auto-updates.
+        self.assertEqual(exec_calls[0][2].get('AGENT_CHAT_BRIDGE_NO_AUTO_UPDATE'), '1')
 
-        # _wait_healthz_idle waits while inFlightCalls > 0 and returns immediately once 0.
+        # Staging rebuild preserves existing dist/cli.js and its mtime when tsc fails.
+        (fake_mcp / 'node_modules/typescript/bin').mkdir(parents=True)
+        (fake_mcp / 'node_modules/typescript/bin/tsc').write_text('', encoding='utf-8')
+        old_mtime = (fake_mcp / 'dist/cli.js').stat().st_mtime
+        with (patch.object(bridge, 'GEMINI_MCP_DIR', fake_mcp),
+              patch.object(bridge, '_find_node', return_value='/usr/local/bin/node'),
+              patch.object(bridge.subprocess, 'run', return_value=type('P', (), {'returncode': 2, 'stderr': 'ts error', 'stdout': ''})())):
+            with self.assertRaisesRegex(RuntimeError, 'ts error'):
+                bridge._rebuild_gemini_mcp(install_deps=False)
+        self.assertEqual((fake_mcp / 'dist/cli.js').read_text(encoding='utf-8'), '// live\n')
+        self.assertEqual((fake_mcp / 'dist/cli.js').stat().st_mtime, old_mtime)
+
+        # _read_runtime_target validates PID and normalizes wildcard bind hosts.
+        rt = Path(self.tmp.name) / 'rt.json'
+        rt.write_text(json.dumps({'pid': 4242, 'host': '0.0.0.0', 'port': 17676}), encoding='utf-8')
+        self.assertEqual(bridge._read_runtime_target(rt, 4242), ('127.0.0.1', 17676))
+        self.assertIsNone(bridge._read_runtime_target(rt, 9999))
+
+        # _is_healthz_idle is strictly fail-closed on busy, missing fields, wrong PID, or errors.
         import http.server
         import threading
-        calls = {'n': 0}
+        payloads = [
+            {'ok': True, 'pid': 4242, 'idleForReload': False},
+            {'ok': True, 'pid': 4242},
+            {'ok': True, 'pid': 9999, 'idleForReload': True},
+            {'ok': True, 'pid': 4242, 'idleForReload': True},
+        ]
+        idx = {'n': 0}
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                calls['n'] += 1
-                body = json.dumps({'ok': True, 'inFlightCalls': 1 if calls['n'] == 1 else 0}).encode()
+                body = json.dumps(payloads[min(idx['n'], len(payloads) - 1)]).encode()
+                idx['n'] += 1
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
@@ -723,12 +802,14 @@ class Tests(unittest.TestCase):
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
-            with patch.object(bridge.time, 'sleep'):
-                bridge._wait_healthz_idle('127.0.0.1', port, timeout=5)
-            self.assertEqual(calls['n'], 2)
+            self.assertFalse(bridge._is_healthz_idle('127.0.0.1', port, expected_pid=4242))
+            self.assertFalse(bridge._is_healthz_idle('127.0.0.1', port, expected_pid=4242))
+            self.assertFalse(bridge._is_healthz_idle('127.0.0.1', port, expected_pid=4242))
+            self.assertTrue(bridge._is_healthz_idle('127.0.0.1', port, expected_pid=4242))
         finally:
             srv.shutdown()
             srv.server_close()
+        self.assertFalse(bridge._is_healthz_idle('127.0.0.1', port, expected_pid=4242))
 
 
 if __name__ == '__main__':

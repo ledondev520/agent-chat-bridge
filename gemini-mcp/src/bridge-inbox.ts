@@ -325,8 +325,8 @@ export class BridgeInbox {
     const sessionKey = mcpSessionId?.trim() || "";
     const boundChannels = sessionKey ? this.sessionChannels.get(sessionKey) : undefined;
     const collected: BridgeInboxMessage[] = [];
+    const moreChannels: string[] = [];
     const hintLines: string[] = [];
-    let hasMore = false;
     let totalChars = 0;
 
     for (const uuid of this.listInboxChannelUuids()) {
@@ -334,7 +334,7 @@ export class BridgeInbox {
       if (boundChannels?.has(uuid)) {
         const remainingSlots = MAX_PIGGYBACK_MESSAGES - collected.length;
         if (remainingSlots <= 0 || totalChars >= MAX_PIGGYBACK_CHARS) {
-          if (this.hasUnreadBytes(uuid)) hasMore = true;
+          if (this.hasUnreadBytes(uuid)) moreChannels.push(this.lookupChannelArg(uuid));
           continue;
         }
         const drained = this.drainChannel(uuid, remainingSlots);
@@ -342,9 +342,9 @@ export class BridgeInbox {
           collected.push(msg);
           totalChars += msg.text.length;
         }
-        if (drained.hasMore) hasMore = true;
+        if (drained.hasMore) moreChannels.push(this.lookupChannelArg(uuid));
       } else {
-        const hint = this.peekUnreadHint(sessionKey, uuid);
+        const hint = this.peekUnreadHint(sessionKey || "stateless", uuid);
         if (hint) hintLines.push(hint);
       }
     }
@@ -356,8 +356,10 @@ export class BridgeInbox {
         : `${m.fromSide ?? "peer"}:${m.fromChat ?? "unknown"}`;
       return `[Bridge Inbox | channel=${m.channel} | from=${sender}]\n${m.text}`;
     });
-    if (hasMore) {
-      lines.push("[Bridge Inbox] More unread messages are waiting; call bridge_wait(channel=\"*\", wait_ms=0) to read the rest.");
+    for (const channelArg of moreChannels) {
+      lines.push(
+        `[Bridge Inbox] More unread messages are waiting in channel "${channelArg}"; call bridge_wait(channel="${channelArg}", wait_ms=0) to read the rest.`,
+      );
     }
     lines.push(...hintLines);
     return `\n\n${lines.join("\n\n")}`;

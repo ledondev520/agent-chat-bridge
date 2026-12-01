@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { satisfies } from "semver";
 import { AgyBridge } from "./agy-bridge.js";
@@ -74,7 +74,23 @@ function normalizeCommand(raw: string | undefined): Command {
 async function runServe(): Promise<void> {
   const { app, config, close } = await createServer();
   const httpServer = app.listen(config.listenPort, config.host, () => {
-    console.log(`devspace agy-bridge listening on http://${config.host}:${config.listenPort}/mcp`);
+    const addr = httpServer.address();
+    const actualPort = typeof addr === "object" && addr ? addr.port : config.listenPort;
+    const runtimeFile = process.env.DEVSPACE_RUNTIME_FILE?.trim();
+    if (runtimeFile) {
+      try {
+        const tmp = `${runtimeFile}.tmp.${process.pid}`;
+        writeFileSync(
+          tmp,
+          JSON.stringify({ pid: process.pid, host: config.host, port: actualPort }),
+          { encoding: "utf8", mode: 0o600 },
+        );
+        renameSync(tmp, runtimeFile);
+      } catch {
+        // Runtime metadata is best-effort and must not abort serving.
+      }
+    }
+    console.log(`devspace agy-bridge listening on http://${config.host}:${actualPort}/mcp`);
     console.log(`public base url: ${config.publicBaseUrl}`);
     console.log(`agy binary: ${config.agy.bin}`);
     console.log(`agy workspace: ${config.agy.workspace}`);

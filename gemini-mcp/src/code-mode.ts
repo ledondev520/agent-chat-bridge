@@ -37,6 +37,8 @@ interface ActiveExecution {
   error?: string;
   done: Promise<void>;
   waiters: Set<() => void>;
+  finishedAtMs?: number;
+  resultDelivered: boolean;
   cleanupTimer?: NodeJS.Timeout;
 }
 
@@ -182,6 +184,7 @@ export class CodeModeManager {
       calls: [],
       done: Promise.resolve(),
       waiters: new Set(),
+      resultDelivered: false,
     };
     this.executions.set(id, execution);
     execution.done = this.runScript(execution, code);
@@ -213,6 +216,20 @@ export class CodeModeManager {
     return this.snapshot(execution);
   }
 
+  activeExecutionCount(): number {
+    const nowMs = Date.now();
+    const graceMs = 5 * 60_000;
+    let count = 0;
+    for (const execution of this.executions.values()) {
+      if (execution.status === "running") {
+        count += 1;
+      } else if (!execution.resultDelivered && execution.finishedAtMs && nowMs - execution.finishedAtMs < graceMs) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     for (const execution of this.executions.values()) {
@@ -242,6 +259,9 @@ export class CodeModeManager {
   }
 
   private snapshot(execution: ActiveExecution): CodeExecutionSnapshot {
+    if (execution.status !== "running") {
+      execution.resultDelivered = true;
+    }
     return {
       execution_id: execution.id,
       status: execution.status,
@@ -359,6 +379,7 @@ export class CodeModeManager {
       }
     } finally {
       clearTimeout(scriptTimeout);
+      execution.finishedAtMs = Date.now();
       for (const w of [...execution.waiters]) w();
       execution.cleanupTimer = setTimeout(() => {
         this.executions.delete(execution.id);

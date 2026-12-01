@@ -75,6 +75,23 @@ class McpSessionEntry implements SessionTaskContext {
     return false;
   }
 
+  activeTaskCount(nowMs: number, uncollectedGraceMs: number): number {
+    let count = 0;
+    for (const t of this.tasksByStep.values()) {
+      if (t.status === "RUNNING") {
+        count += 1;
+      } else if (
+        t.backgrounded
+        && !t.isDaemon
+        && !t.fullResultDeliveredViaStatus
+        && nowMs - t.lastProgressMs < uncollectedGraceMs
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   pushNotice(notice: SessionNoticeItem): void {
     this.notices.push(notice);
   }
@@ -201,6 +218,16 @@ export class AgyBridge {
 
   activeSessionCount(): number {
     return this.mcpSessions.size;
+  }
+
+  activeTaskCount(): number {
+    const nowMs = Date.now();
+    const graceMs = 5 * 60_000;
+    let total = 0;
+    for (const entry of this.mcpSessions.values()) {
+      total += entry.activeTaskCount(nowMs, graceMs);
+    }
+    return total;
   }
 
   async callTool(
