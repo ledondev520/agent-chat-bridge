@@ -75,7 +75,7 @@ class McpSessionEntry implements SessionTaskContext {
     return false;
   }
 
-  activeTaskCount(nowMs: number, uncollectedGraceMs: number): number {
+  activeTaskCount(nowMs: number, uncollectedRetentionMs: number): number {
     let count = 0;
     for (const t of this.tasksByStep.values()) {
       if (t.status === "RUNNING") {
@@ -84,7 +84,7 @@ class McpSessionEntry implements SessionTaskContext {
         t.backgrounded
         && !t.isDaemon
         && !t.fullResultDeliveredViaStatus
-        && nowMs - t.lastProgressMs < uncollectedGraceMs
+        && nowMs - (t.completedAtMs ?? t.lastProgressMs) < uncollectedRetentionMs
       ) {
         count += 1;
       }
@@ -222,10 +222,10 @@ export class AgyBridge {
 
   activeTaskCount(): number {
     const nowMs = Date.now();
-    const graceMs = 5 * 60_000;
+    const retentionMs = this.config.sessionIdleTtlMs;
     let total = 0;
     for (const entry of this.mcpSessions.values()) {
-      total += entry.activeTaskCount(nowMs, graceMs);
+      total += entry.activeTaskCount(nowMs, retentionMs);
     }
     return total;
   }

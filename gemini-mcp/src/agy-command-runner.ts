@@ -292,6 +292,7 @@ export interface ManagedTaskRecord {
   isDaemon: boolean;
   startTimeIsoUtc: string;
   lastProgressMs: number;
+  completedAtMs?: number;
   status: TaskStatusEnum;
   exitCode: number;
   terminatedBySignal: number | null;
@@ -489,6 +490,7 @@ export async function executeRunCommand(
       } else if (signal) {
         record.exitCode = 128;
       }
+      record.completedAtMs = Date.now();
 
       if (record.backgrounded) {
         const tsUtc = formatAgyUtcTimestamp();

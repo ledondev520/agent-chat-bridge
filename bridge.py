@@ -10,6 +10,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -1604,14 +1605,17 @@ def update_repo(c=None, check_only=False, git_runner=None, rebuild_fn=None):
 
             pending_rebuild = bool(prev.get('pendingMcpRebuild'))
             pending_install = bool(prev.get('pendingMcpInstall'))
+            prev_restarts = [r for r in prev.get('restartRequired', []) if isinstance(r, str)]
+            mcp_installed = (GEMINI_MCP_DIR / 'node_modules').is_dir() or (GEMINI_MCP_DIR / 'dist/cli.js').is_file()
             if head == upstream:
-                if pending_rebuild and (GEMINI_MCP_DIR / 'node_modules').is_dir():
+                if pending_rebuild:
                     if check_only:
                         state = {**prev, 'status': 'repair_needed', 'commit': head[:12], 'lastCheckAt': now}
                         _save_update_state(state)
                         return state
+                    install_needed = pending_install or not (GEMINI_MCP_DIR / 'node_modules').is_dir()
                     try:
-                        (rebuild_fn or _rebuild_gemini_mcp)(install_deps=pending_install)
+                        (rebuild_fn or _rebuild_gemini_mcp)(install_deps=install_needed)
                     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
                         state = {
                             **prev,
@@ -1619,19 +1623,25 @@ def update_repo(c=None, check_only=False, git_runner=None, rebuild_fn=None):
                             'commit': head[:12],
                             'geminiMcpRebuilt': False,
                             'pendingMcpRebuild': True,
-                            'pendingMcpInstall': pending_install,
+                            'pendingMcpInstall': install_needed,
                             'geminiMcpBuildError': str(e)[:300],
                             'lastCheckAt': now,
                         }
                         _save_update_state(state)
                         return state
+                    restarts = []
+                    if (GEMINI_MCP_DIR / 'dist/cli.js').is_file():
+                        restarts.append('gemini-web')
+                    for r in prev_restarts:
+                        if r not in restarts:
+                            restarts.append(r)
                     state = {
                         'status': 'updated',
                         'from': prev.get('from', head[:12]),
                         'commit': head[:12],
                         'changedCount': prev.get('changedCount', 0),
                         'geminiMcpRebuilt': True,
-                        'restartRequired': ['gemini-web'] if (GEMINI_MCP_DIR / 'dist/cli.js').is_file() else [],
+                        'restartRequired': restarts,
                         'lastCheckAt': now,
                         'lastUpdateAt': now,
                     }
@@ -1659,32 +1669,49 @@ def update_repo(c=None, check_only=False, git_runner=None, rebuild_fn=None):
             git_cmd(['merge', '--ff-only', '--quiet', upstream], timeout=20)
             changed = [line.strip() for line in git_cmd(['diff', '--name-only', head, upstream], timeout=10).splitlines() if line.strip()]
             mcp_changed = any(f.startswith('gemini-mcp/') for f in changed)
-            need_mcp_rebuild = mcp_changed or pending_rebuild
+            need_mcp_rebuild = (mcp_changed and mcp_installed) or pending_rebuild
             sidecar_changed = 'ag_sidecar.py' in changed
-            deps_changed = pending_install or any(
-                f in ('gemini-mcp/package.json', 'gemini-mcp/package-lock.json', 'gemini-mcp/pnpm-lock.yaml')
-                for f in changed
+            deps_changed = (
+                pending_install
+                or (need_mcp_rebuild and not (GEMINI_MCP_DIR / 'node_modules').is_dir())
+                or any(
+                    f in ('gemini-mcp/package.json', 'gemini-mcp/package-lock.json', 'gemini-mcp/pnpm-lock.yaml')
+                    for f in changed
+                )
             )
+            restarts = [r for r in prev_restarts if pending_rebuild and r == 'antigravity-sidecar']
+            if sidecar_changed and 'antigravity-sidecar' not in restarts:
+                restarts.append('antigravity-sidecar')
             rebuilt = False
             build_error = None
-            if need_mcp_rebuild and (GEMINI_MCP_DIR / 'node_modules').is_dir():
+            if need_mcp_rebuild:
+                # Persist pendingMcpRebuild immediately after fast-forward so an interrupted install/build still recovers on the same SHA.
+                _save_update_state({
+                    'status': 'partial',
+                    'from': head[:12],
+                    'commit': upstream[:12],
+                    'changedCount': len(changed),
+                    'geminiMcpRebuilt': False,
+                    'pendingMcpRebuild': True,
+                    'pendingMcpInstall': deps_changed,
+                    'restartRequired': restarts,
+                    'lastCheckAt': now,
+                    'lastUpdateAt': now,
+                })
                 try:
                     (rebuild_fn or _rebuild_gemini_mcp)(install_deps=deps_changed)
                     rebuilt = True
                 except (OSError, RuntimeError, subprocess.SubprocessError) as e:
                     build_error = str(e)[:300]
-            restart_required = []
-            if rebuilt and (GEMINI_MCP_DIR / 'dist/cli.js').is_file():
-                restart_required.append('gemini-web')
-            if sidecar_changed:
-                restart_required.append('antigravity-sidecar')
+            if rebuilt and (GEMINI_MCP_DIR / 'dist/cli.js').is_file() and 'gemini-web' not in restarts:
+                restarts.insert(0, 'gemini-web')
             state = {
                 'status': 'partial' if build_error else 'updated',
                 'from': head[:12],
                 'commit': upstream[:12],
                 'changedCount': len(changed),
                 'geminiMcpRebuilt': rebuilt,
-                'restartRequired': restart_required,
+                'restartRequired': restarts,
                 'lastCheckAt': now,
                 'lastUpdateAt': now,
             }
@@ -1772,7 +1799,8 @@ def _read_runtime_target(runtime_file, expected_pid):
 def _is_healthz_idle(host, port, expected_pid=None):
     """Fail-closed reload gate: returns True only when this exact instance confirms idleForReload."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    url = f'http://{host}:{port}/healthz'
+    host_part = f'[{host}]' if ':' in host and not host.startswith('[') else host
+    url = f'http://{host_part}:{port}/healthz'
     try:
         with opener.open(url, timeout=2) as resp:
             if getattr(resp, 'status', 200) != 200:
@@ -1780,10 +1808,10 @@ def _is_healthz_idle(host, port, expected_pid=None):
             data = json.loads(resp.read().decode('utf-8'))
         if not isinstance(data, dict) or data.get('ok') is not True:
             return False
-        if expected_pid is not None and data.get('pid') is not None and data.get('pid') != expected_pid:
+        if expected_pid is not None and data.get('pid') != expected_pid:
             return False
         return data.get('idleForReload') is True
-    except (OSError, ValueError, urllib.error.URLError):
+    except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
         return False
 
 
@@ -1834,12 +1862,12 @@ def _serve_gemini_web_supervised(node_bin, cmd, env, extra_args):
                 now = time.time()
                 cur_bridge_mtime = _file_mtime(bridge_file)
                 cur_dist_mtime = _file_mtime(dist_cli)
-                if not _update_lock_busy() and dist_cli.is_file():
+                if not _update_lock_busy() and not read_update_state().get('pendingMcpRebuild') and dist_cli.is_file():
                     if cur_bridge_mtime > launch_bridge_mtime and now - cur_bridge_mtime >= 1.0:
                         pending_reload = 'bridge'
                     elif pending_reload != 'bridge' and cur_dist_mtime > launch_dist_mtime and now - cur_dist_mtime >= 1.0:
                         pending_reload = 'mcp'
-                if pending_reload:
+                if pending_reload and not _update_lock_busy() and not read_update_state().get('pendingMcpRebuild'):
                     target = _read_runtime_target(runtime_file, current_child.pid)
                     if target is not None and _is_healthz_idle(target[0], target[1], current_child.pid):
                         break

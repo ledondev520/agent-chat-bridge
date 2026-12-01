@@ -489,8 +489,14 @@ if (args[0] === "wait") {
   assert.equal(healthRunning.idleForReload, false);
   assert.ok(Number(healthRunning.runningTasks) >= 1);
 
-  // Even after the command finishes, uncollected background output keeps idleForReload=false.
+  // Even after the command finishes (and even if its last stdout was 6 minutes earlier),
+  // uncollected background output is protected from completion time until collected.
   await new Promise((r) => setTimeout(r, 1_100));
+  for (const session of (running.bridge as unknown as { mcpSessions: Map<string, { tasksByStep: Map<number, { lastProgressMs: number }> }> }).mcpSessions.values()) {
+    for (const task of session.tasksByStep.values()) {
+      task.lastProgressMs = Date.now() - 6 * 60_000;
+    }
+  }
   const healthUncollected = await (await fetch(`${baseUrl}/healthz`)).json() as Record<string, unknown>;
   assert.equal(healthUncollected.idleForReload, false);
 
@@ -615,10 +621,18 @@ test("healthz idleForReload stays false while a Code Mode execute script is runn
   assert.equal(healthRunning.idleForReload, false);
   assert.equal(healthRunning.runningExecutions, 1);
 
-  // Even after the script completes, uncollected result keeps idleForReload=false until polled.
+  // Even 6 minutes after completion (still within the 10-min COMPLETED_TTL_MS claimable window),
+  // uncollected result keeps idleForReload=false until polled.
   await new Promise((r) => setTimeout(r, 700));
-  const healthUncollected = await (await fetch(`${baseUrl}/healthz`)).json() as Record<string, unknown>;
-  assert.equal(healthUncollected.idleForReload, false);
+  const origNow = Date.now;
+  Date.now = () => origNow() + 6 * 60_000;
+  try {
+    const healthAt6Min = await (await fetch(`${baseUrl}/healthz`)).json() as Record<string, unknown>;
+    assert.equal(healthAt6Min.idleForReload, false);
+    assert.equal(healthAt6Min.runningExecutions, 1);
+  } finally {
+    Date.now = origNow;
+  }
 
   const polled = await client.callTool({
     name: "poll_execution",

@@ -218,12 +218,15 @@ export class CodeModeManager {
 
   activeExecutionCount(): number {
     const nowMs = Date.now();
-    const graceMs = 5 * 60_000;
     let count = 0;
     for (const execution of this.executions.values()) {
       if (execution.status === "running") {
         count += 1;
-      } else if (!execution.resultDelivered && execution.finishedAtMs && nowMs - execution.finishedAtMs < graceMs) {
+      } else if (
+        !execution.resultDelivered
+        && execution.finishedAtMs
+        && nowMs - execution.finishedAtMs < COMPLETED_TTL_MS
+      ) {
         count += 1;
       }
     }

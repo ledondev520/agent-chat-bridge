@@ -674,28 +674,55 @@ class Tests(unittest.TestCase):
             self.assertEqual(rebuilds, [False, True])
             self.assertEqual(upd2['restartRequired'], ['gemini-web', 'antigravity-sidecar'])
 
-            # Failed gemini-mcp rebuild records partial + pendingMcpRebuild, omits gemini-web restart,
-            # keeps old dist/ untouched, flags repair_needed on --check, and repairs on same-SHA retry.
+            # Failed gemini-mcp rebuild records partial + pendingMcpRebuild BEFORE build runs (crash-safe),
+            # omits gemini-web restart, keeps old dist/ untouched, preserves sidecar restart notice,
+            # keeps pendingMcpRebuild even if node_modules disappears, and repairs on same-SHA retry.
+            (work / 'ag_sidecar.py').write_text('# sidecar v3b\n', encoding='utf-8')
             (work / 'gemini-mcp/src/server.ts').write_text('// v3-fail-then-recover\n', encoding='utf-8')
             g(work, 'add', '.')
             g(work, 'commit', '-m', 'v3b')
             g(work, 'push', 'origin', 'HEAD')
 
+            state_during_build = {}
+
             def fail_once(install_deps=False):
+                state_during_build.update(bridge.read_update_state())
                 raise RuntimeError('simulated tsc failure')
 
             partial = bridge.update_repo(rebuild_fn=fail_once)
+            self.assertTrue(state_during_build.get('pendingMcpRebuild'))
             self.assertEqual(partial['status'], 'partial')
             self.assertTrue(partial['pendingMcpRebuild'])
-            self.assertEqual(partial['restartRequired'], [])
+            self.assertEqual(partial['restartRequired'], ['antigravity-sidecar'])
             self.assertEqual((clone / 'gemini-mcp/dist/cli.js').read_text(encoding='utf-8'), '// built\n')
+            # Even if node_modules was deleted mid-failure, --check still flags repair_needed and retry installs deps.
+            (clone / 'gemini-mcp/node_modules').rmdir()
             self.assertEqual(bridge.update_repo(check_only=True)['status'], 'repair_needed')
-            repaired = bridge.update_repo(rebuild_fn=lambda install_deps=False: rebuilds.append(install_deps))
+            self.assertTrue(bridge.read_update_state().get('pendingMcpRebuild'))
+            repair_installs = []
+            repaired = bridge.update_repo(rebuild_fn=lambda install_deps=False: (
+                repair_installs.append(install_deps),
+                (clone / 'gemini-mcp/node_modules').mkdir(parents=True, exist_ok=True),
+            ))
             self.assertEqual(repaired['status'], 'updated')
             self.assertTrue(repaired['geminiMcpRebuilt'])
-            self.assertEqual(repaired['restartRequired'], ['gemini-web'])
+            self.assertEqual(repair_installs, [True])
+            self.assertEqual(repaired['restartRequired'], ['gemini-web', 'antigravity-sidecar'])
             self.assertNotIn('pendingMcpRebuild', bridge.read_update_state())
             self.assertEqual(bridge.update_repo()['status'], 'up_to_date')
+
+            # Pure CLI install (no node_modules and no dist/cli.js) skips MCP rebuild cleanly.
+            cli_clone = base / 'cli-only-install'
+            g(base, 'clone', str(remote), str(cli_clone))
+            (work / 'gemini-mcp/src/server.ts').write_text('// cli-skip\n', encoding='utf-8')
+            g(work, 'add', '.')
+            g(work, 'commit', '-m', 'v3-cli-skip')
+            g(work, 'push', 'origin', 'HEAD')
+            with patch.object(bridge, 'ROOT', cli_clone), patch.object(bridge, 'GEMINI_MCP_DIR', cli_clone / 'gemini-mcp'):
+                cli_upd = bridge.update_repo(rebuild_fn=lambda **kw: self.fail('pure CLI install must not rebuild MCP'))
+            self.assertEqual(cli_upd['status'], 'updated')
+            self.assertFalse(cli_upd['geminiMcpRebuilt'])
+            self.assertEqual(cli_upd['restartRequired'], [])
 
             # External GIT_DIR/GIT_WORK_TREE env vars must NOT redirect updates to another repo.
             other_repo = base / 'unrelated-repo'
@@ -710,7 +737,7 @@ class Tests(unittest.TestCase):
             g(work, 'commit', '-m', 'v3c')
             g(work, 'push', 'origin', 'HEAD')
             with patch.dict(bridge.os.environ, {'GIT_DIR': str(other_repo / '.git'), 'GIT_WORK_TREE': str(other_repo)}, clear=False):
-                isolated = bridge.update_repo()
+                isolated = bridge.update_repo(rebuild_fn=lambda **kw: None)
             self.assertEqual(isolated['status'], 'updated')
             self.assertEqual((clone / 'bridge.py').read_text(encoding='utf-8'), '# v3c\n')
             self.assertEqual(g(other_repo, 'rev-parse', 'HEAD'), other_head_before)
@@ -774,12 +801,15 @@ class Tests(unittest.TestCase):
         self.assertEqual(bridge._read_runtime_target(rt, 4242), ('127.0.0.1', 17676))
         self.assertIsNone(bridge._read_runtime_target(rt, 9999))
 
-        # _is_healthz_idle is strictly fail-closed on busy, missing fields, wrong PID, or errors.
+        # _is_healthz_idle is strictly fail-closed on busy, missing fields, missing/wrong PID,
+        # truncated responses (IncompleteRead), or connection errors.
+        import http.client
         import http.server
         import threading
         payloads = [
             {'ok': True, 'pid': 4242, 'idleForReload': False},
             {'ok': True, 'pid': 4242},
+            {'ok': True, 'idleForReload': True},
             {'ok': True, 'pid': 9999, 'idleForReload': True},
             {'ok': True, 'pid': 4242, 'idleForReload': True},
         ]
@@ -805,11 +835,73 @@ class Tests(unittest.TestCase):
             self.assertFalse(bridge._is_healthz_idle('127.0.0.1', port, expected_pid=4242))
             self.assertFalse(bridge._is_healthz_idle('127.0.0.1', port, expected_pid=4242))
             self.assertFalse(bridge._is_healthz_idle('127.0.0.1', port, expected_pid=4242))
+            self.assertFalse(bridge._is_healthz_idle('127.0.0.1', port, expected_pid=4242))
             self.assertTrue(bridge._is_healthz_idle('127.0.0.1', port, expected_pid=4242))
         finally:
             srv.shutdown()
             srv.server_close()
         self.assertFalse(bridge._is_healthz_idle('127.0.0.1', port, expected_pid=4242))
+
+        # Truncated HTTP response (IncompleteRead) returns False cleanly instead of crashing supervisor.
+        class TruncatedResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): raise http.client.IncompleteRead(b'{"ok":true')
+
+        class FakeOpener:
+            def open(self, url, timeout=2): return TruncatedResp()
+
+        with patch.object(bridge.urllib.request, 'build_opener', return_value=FakeOpener()):
+            self.assertFalse(bridge._is_healthz_idle('127.0.0.1', 17676, expected_pid=4242))
+
+        # Supervisor does NOT reload while pendingMcpRebuild is true even if bridge.py mtime changed,
+        # and executes reload once pendingMcpRebuild clears and lock is free.
+        fake_bridge = Path(self.tmp.name) / 'bridge.py'
+        fake_bridge.write_text('# v1\n', encoding='utf-8')
+        old_t = bridge.time.time() - 10
+        bridge.os.utime(fake_bridge, (old_t, old_t))
+        bridge.os.utime(fake_mcp / 'dist/cli.js', (old_t, old_t))
+        bridge._save_update_state({'status': 'partial', 'pendingMcpRebuild': True})
+        step = {'n': 0}
+
+        class FakeChild:
+            pid = 4242
+            def __init__(self):
+                self.terminated = False
+            def poll(self): return 0 if self.terminated else None
+            def terminate(self): self.terminated = True
+            def wait(self, timeout=None): return 0
+            def send_signal(self, sig): self.terminated = True
+
+        child = FakeChild()
+        execs = []
+
+        def fake_sleep(_sec):
+            step['n'] += 1
+            if step['n'] == 1:
+                # bridge.py changes while pendingMcpRebuild is still True -> must NOT reload!
+                new_t = bridge.time.time() - 2
+                bridge.os.utime(fake_bridge, (new_t, new_t))
+            elif step['n'] == 2:
+                self.assertFalse(child.terminated)
+                # Repair finishes and clears pendingMcpRebuild -> next loop reloads cleanly.
+                bridge._save_update_state({'status': 'updated'})
+
+        with (patch.object(bridge, 'GEMINI_MCP_DIR', fake_mcp),
+              patch.object(bridge, '__file__', str(fake_bridge)),
+              patch.object(bridge.subprocess, 'Popen', return_value=child),
+              patch.object(bridge, 'maybe_spawn_auto_update', return_value=False),
+              patch.object(bridge, '_read_runtime_target', return_value=('127.0.0.1', 17676)),
+              patch.object(bridge, '_is_healthz_idle', return_value=True),
+              patch.object(bridge.time, 'sleep', side_effect=fake_sleep),
+              patch.object(bridge.signal, 'signal'),
+              patch.object(bridge.os, 'execvpe', side_effect=lambda *a: (execs.append(a), (_ for _ in ()).throw(SystemExit(0))))):
+            with self.assertRaises(SystemExit):
+                bridge._serve_gemini_web_supervised('/usr/local/bin/node', ['node', 'cli.js', 'serve'], {}, [])
+        self.assertTrue(child.terminated)
+        self.assertEqual(len(execs), 1)
+        self.assertGreaterEqual(step['n'], 2)
 
 
 if __name__ == '__main__':
