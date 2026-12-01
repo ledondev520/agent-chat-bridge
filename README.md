@@ -61,6 +61,8 @@
 
 ### 常用命令
 
+连通性测试、探活和普通消息照常投递，不占新单的 CR 轮转位置。新首审用 `--review` 且省略 `--chat`，按各席「队列条数＋在审轮数」选人，同负载从上次业务分单的下一席开始。定向复审带原主审 `--chat`；新消息若点名已退役席、明确要求回原主审且没有同席接班映射，桥提示使用该席现地址，保留原送审内容。池内业务分单回执的 `reviewLoadAtDispatch` 可回查分单当时三席的队列与在审状态。
+
 ```sh
 agent-chat-bridge send --to codex --wait --message '请审查提交 xxx'
 agent-chat-bridge send --to codex --from-side antigravity --from-chat <AG_UUID> --message '...'

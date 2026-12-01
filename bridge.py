@@ -530,12 +530,13 @@ def _claude_run(argv):
         os.close(lock_fd)
 
 
-def next_review_chat(reviewers):
+def next_review_chat(reviewers, loads=None):
     """Pick the least-loaded active reviewer under send_lock, round-robin on ties."""
     cursor = STATE / 'last-review-chat'
     previous = json.loads(cursor.read_text()) if cursor.exists() else None
     start = reviewers.index(previous) + 1 if previous in reviewers else 0
-    loads = review_queue.snapshot(reviewers)
+    if loads is None:
+        loads = review_queue.snapshot(reviewers)
     candidates = []
     for candidate in reviewers[start:] + reviewers[:start]:
         try:
@@ -547,6 +548,44 @@ def next_review_chat(reviewers):
         raise RuntimeError('No configured Codex reviewer has a readable local transcript')
     keys = [key for key in ('queued', 'active') if all(loads[c][key] is not None for c in candidates)]
     return min(candidates, key=lambda c: sum(loads[c][key] for key in keys))
+
+
+def is_connectivity_probe(message):
+    # An explicit leading probe label differs from a CR about connectivity checks.
+    heading = message.lstrip().lstrip('【[').partition('\n')[0]
+    return bool(re.match(r'(?:(?:双向桥|后台桥|链路)?连通性(?:实测|验收)?(?:测试|探活|探针)|'
+                         r'connectivity (?:test|probe)|smoke ping)(?=$|[】\]｜|，,:：。；;!！]|\s+[-|:])',
+                         heading, re.I))
+
+
+def is_pool_review(message, requested_review):
+    if is_connectivity_probe(message):
+        return False
+    if requested_review:
+        return True
+    # Thread and receipt UUIDs carry hex segments as long as abbreviated Git hashes.
+    body = re.sub(r'(?<![a-z0-9])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![a-z0-9])', '', message, flags=re.I)
+    if not re.search(r'(?<![a-zA-Z0-9])[0-9a-f]{7,40}(?![a-zA-Z0-9])', body):
+        return False
+    heading = body.strip().partition('\n')[0]
+    # Headings such as “独立 CR 申请” and “独立 CR 结论” refer to opposite directions.
+    review_name = r'(?:独立\s*(?:首审|(?:代码)?审查|CR)|首审|代码审查|code review|\bCR\b)'
+    if re.search(review_name + r'\s*(?:请求|申请|request)', heading, re.I):
+        return True
+    if re.match(r'^[【\[]?(?:独立首审|独立代码审查|独立\s*CR(?:\s*首审)?)\s*[｜|】\]]', heading, re.I):
+        return True
+    request = r'(?:请(?!勿|不要)|申请|请求|please).{0,180}?(?:审查|首审|复审|续审|终审|\bCR\b|\breview\b(?!-))'
+    return bool(re.search(request, body[:600], re.I))
+
+
+def requires_original_reviewer(message):
+    # Match an instruction to revisit a review, not a test or a feature described in the diff.
+    heading = message.strip().partition('\n')[0].partition('】')[0]
+    if re.search(r'(?:续审|复审|终审)\s*[`#]?[0-9a-f]{7,40}(?![0-9a-f])', heading, re.I):
+        return True
+    return bool(re.search(r'原主审|定向(?:第?[一二三四五六七八九十0-9]+轮)?(?:复[审验核查]|续审|终审)|'
+                          r'请[^。！？\n]{0,100}(?:复审|终审|续审)|上轮(?:复审|审查)?报告|'
+                          r'original reviewer|follow[- ]?up review|please re[- ]?review', message, re.I))
 
 
 def review_header(message_id, author, author_side='antigravity'):
@@ -658,18 +697,20 @@ def send(c, to, message, message_id, ag_factory=None, command=run_queue, chat=No
     pooled = to == 'codex' and len(reviewers) > 1 and (chat is None or (retired_target and not successor))
     with send_lock(3 if pooled else 0, f'Another bridge send is in progress; retry with the SAME ID {message_id}'):
         prior = json.loads(path.read_text()) if path.exists() else None
-        if prior and prior.get('routing') in ('review_pool', 'review_successor') and to == 'codex' and chat == prior.get('requestedChat'):
+        if prior and prior.get('routing') in ('review_pool', 'message_pool', 'review_successor') and to == 'codex' and chat == prior.get('requestedChat'):
             target_chat = prior['chat']
         elif not prior and pooled:
-            target_chat = next_review_chat(reviewers)
+            if chat is not None and not is_connectivity_probe(message) and requires_original_reviewer(message):
+                raise ValueError('No same-seat successor for this retired reviewer; address the original reviewer by its current chat ID')
+            loads = review_queue.snapshot(reviewers)
+            target_chat = next_review_chat(reviewers, loads)
         digest = delivery_digest(to, target_chat, message, from_chat, sender_side)
         if prior:
             if prior['digest'] != digest:
                 raise ValueError('Message ID already belongs to different content or destination')
             return attach_chat_names(prior)  # Unknown outcomes never trigger automatic resends.
-        conventional_cr = (re.search(r'\b[0-9a-f]{40}\b', message) and
-                           re.search(r'(?:请|申请|请求|please).{0,180}?(?:审查|复审|续审|终审|\bCR\b|review)', message[:600], re.I))
-        transferable = pooled and from_chat is not None and (review or conventional_cr)
+        business_review = pooled and chat is None and is_pool_review(message, review)
+        transferable = business_review and from_chat is not None
         assignment = c.get('review_assignment')
         if transferable:
             header = review_header(message_id, from_chat, sender_side)
@@ -718,8 +759,10 @@ def send(c, to, message, message_id, ag_factory=None, command=run_queue, chat=No
                     reply_to['chatName'] = sender_name
                 receipt['replyTo'] = reply_to
             if pooled:
-                receipt['routing'] = 'review_pool'
-                save(STATE / 'last-review-chat', target_chat)
+                receipt['routing'] = 'review_pool' if business_review else 'message_pool'
+                if business_review:
+                    receipt['reviewLoadAtDispatch'] = loads
+                    save(STATE / 'last-review-chat', target_chat)
             if transferable:
                 receipt['reviewOwner'] = target_chat
                 if assignment:

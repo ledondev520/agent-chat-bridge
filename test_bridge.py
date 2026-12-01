@@ -168,7 +168,7 @@ class Tests(unittest.TestCase):
         calls = []
 
         def submit(mid, chat=None, body='review'):
-            return bridge.send(self.c, 'codex', body, mid, chat=chat, from_chat=CHAT,
+            return bridge.send(self.c, 'codex', body, mid, chat=chat, from_chat=CHAT, review=True,
                                command=lambda args, **kw: calls.append(args[3]) or 'queued')
 
         with patch.object(bridge, 'codex_messages', return_value=[{'role': 'user'}]):
@@ -182,10 +182,51 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 submit(MID, body='changed')
             self.assertNotIn('routing', submit('00000000-0000-0000-0000-000000000003', first))
-            self.assertEqual(submit('00000000-0000-0000-0000-000000000004')['chat'], second)
+            self.assertEqual(submit('00000000-0000-0000-0000-000000000004')['chat'], first)
             self.c['codex_review_chats'] = [first]
             self.assertEqual(submit(MID), a)
-        self.assertEqual(calls, [second, first, first, second])
+        self.assertEqual(calls, [second, first, first, first])
+
+    def test_probe_and_direct_recheck_do_not_advance_business_cursor(self):
+        first, second, third = self.c['codex'], CHAT, RETIRED_REVIEWS[1]
+        self.c['codex_review_chats'] = [first, second, third]
+        bridge.save(bridge.STATE / 'last-review-chat', third)
+        loads = {seat: {'queued': 0, 'active': 0, 'archived': False} for seat in (first, second, third)}
+        loads[first]['active'] = 1
+        ids = iter(str(bridge.uuid.uuid4()) for _ in range(5))
+        with patch.object(bridge.review_queue, 'snapshot', return_value=loads), patch.object(bridge, 'codex_messages', return_value=[{}]):
+            def submit(body, mid=None, **kwargs):
+                return bridge.send(self.c, 'codex', body, mid or next(ids), from_chat=CHAT,
+                                   command=lambda args, **kw: 'queued', **kwargs)
+            self.assertFalse(bridge.is_pool_review('Connectivity test: reply pong for abc1234', True))
+            self.assertTrue(bridge.is_pool_review('请审查 abc1234 中的连通性测试', False))
+            self.assertFalse(bridge.is_pool_review('【双向桥连通性实测探针｜非代码审查】请勿调用 review-start ' + MID, True))
+            self.assertFalse(bridge.is_pool_review('请审查是否能收件 ' + MID, False))
+            for title in ('独立 CR 请求：固定差异', '【独立代码审查请求】', '【轻量静态独立 CR 申请｜某项修复】', '【独立 CR 首审｜范围：123abd4】'):
+                self.assertTrue(bridge.is_pool_review(title + '\ncommit: 123abd4', False))
+            self.assertFalse(bridge.is_pool_review('【发布前独立 CR 结论：通过】提交 123abc456 已放行。', False))
+            self.assertFalse(bridge.is_pool_review('【续审独立 CR 结论：通过】提交 123abc456 已放行。', False))
+            self.c['retired_codex_review_chats'] = [RETIRED_REVIEWS[0]]
+            old_request = '请对以下提交完成独立 Code Review（作者已提供定向测试）：123abc456，修订复核前解析分仓规范。'
+            legacy = submit(old_request, mid=str(bridge.uuid.uuid4()), chat=RETIRED_REVIEWS[0])
+            self.assertEqual((legacy['routing'], legacy['requestedChat']), ('message_pool', RETIRED_REVIEWS[0]))
+            for wording in ('请对固定提交 123abc456 定向复审', '已修复上轮问题，请定向复验 123abc456', '【读池收口｜续审 8bd4e9463】'):
+                with self.assertRaisesRegex(ValueError, 'same-seat successor'):
+                    submit(wording, mid=str(bridge.uuid.uuid4()), chat=RETIRED_REVIEWS[0], review=True)
+            mid = next(ids)
+            probe = '【连通性验收测试｜无需审查】请回传双向链路已通。'
+            ping = submit(probe, mid, review=True)
+            self.assertEqual((ping['routing'], ping['chat']), ('message_pool', second))
+            self.assertNotIn('reviewOwner', ping)
+            self.assertEqual(submit('收到，谢谢。')['routing'], 'message_pool')
+            submit('请原主审复核 123abc456', chat=first, review=True)
+            self.assertEqual(json.loads((bridge.STATE / 'last-review-chat').read_text()), third)
+            a = submit('【独立首审请求】提交 123abc456 修复连通性测试脚本')
+            self.assertEqual((a['routing'], a['reviewOwner'], a['chat']), ('review_pool', second, second))
+            self.assertEqual(a['reviewLoadAtDispatch'], loads)
+            self.assertEqual(submit(probe, mid, review=True), ping)
+            b = submit('首审', review=True)
+            self.assertEqual(b['chat'], third)
 
     def test_pool_skips_unreadable_endpoint_and_never_replays_uncertain_send(self):
         first, second = self.c['codex'], '33333333-3333-4444-5555-666666666666'
@@ -220,10 +261,10 @@ class Tests(unittest.TestCase):
 
         def submit_second():
             second_entering.set()
-            return bridge.send(self.c, 'codex', 'another review', RETIRED_REVIEWS[0], command=lambda *a, **k: 'queued')
+            return bridge.send(self.c, 'codex', 'another review', RETIRED_REVIEWS[0], review=True, command=lambda *a, **k: 'queued')
 
         with patch.object(bridge, 'codex_messages', return_value=[{}]), ThreadPoolExecutor(2) as executor:
-            a = executor.submit(self.send, side='codex', command=queue_first)
+            a = executor.submit(bridge.send, self.c, 'codex', 'first review', MID, review=True, command=queue_first)
             self.assertTrue(first_queuing.wait(2))
             b = executor.submit(submit_second)
             self.assertTrue(second_entering.wait(2))
