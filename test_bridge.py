@@ -711,6 +711,32 @@ class Tests(unittest.TestCase):
             self.assertNotIn('pendingMcpRebuild', bridge.read_update_state())
             self.assertEqual(bridge.update_repo()['status'], 'up_to_date')
 
+            # Unwritable STATE directory (with existing writable lock) fails closed BEFORE fast-forward
+            # and BEFORE build; restoring write permission completes the update cleanly.
+            ro_state = base / 'ro-state'
+            ro_state.mkdir(mode=0o700)
+            (ro_state / 'update.lock').touch(mode=0o600)
+            (work / 'gemini-mcp/src/server.ts').write_text('// ro-state-check\n', encoding='utf-8')
+            g(work, 'add', '.')
+            g(work, 'commit', '-m', 'v3-ro-state')
+            g(work, 'push', 'origin', 'HEAD')
+            head_before_ro = g(clone, 'rev-parse', 'HEAD')
+            ro_builds = []
+            bridge.os.chmod(ro_state, 0o500)
+            try:
+                with patch.object(bridge, 'STATE', ro_state):
+                    ro_res = bridge.update_repo(rebuild_fn=lambda install_deps=False: ro_builds.append(install_deps))
+            finally:
+                bridge.os.chmod(ro_state, 0o700)
+            self.assertEqual(ro_res['status'], 'error')
+            self.assertEqual(ro_builds, [])
+            self.assertEqual(g(clone, 'rev-parse', 'HEAD'), head_before_ro)
+            with patch.object(bridge, 'STATE', ro_state):
+                self.assertEqual(bridge.update_repo(check_only=True)['status'], 'update_available')
+                recovered = bridge.update_repo(rebuild_fn=lambda install_deps=False: ro_builds.append(install_deps))
+            self.assertEqual(recovered['status'], 'updated')
+            self.assertEqual(ro_builds, [False])
+
             # Pure CLI install (no node_modules and no dist/cli.js) skips MCP rebuild cleanly.
             cli_clone = base / 'cli-only-install'
             g(base, 'clone', str(remote), str(cli_clone))

@@ -1666,7 +1666,6 @@ def update_repo(c=None, check_only=False, git_runner=None, rebuild_fn=None):
                 _save_update_state(state)
                 return state
 
-            git_cmd(['merge', '--ff-only', '--quiet', upstream], timeout=20)
             changed = [line.strip() for line in git_cmd(['diff', '--name-only', head, upstream], timeout=10).splitlines() if line.strip()]
             mcp_changed = any(f.startswith('gemini-mcp/') for f in changed)
             need_mcp_rebuild = (mcp_changed and mcp_installed) or pending_rebuild
@@ -1682,11 +1681,9 @@ def update_repo(c=None, check_only=False, git_runner=None, rebuild_fn=None):
             restarts = [r for r in prev_restarts if pending_rebuild and r == 'antigravity-sidecar']
             if sidecar_changed and 'antigravity-sidecar' not in restarts:
                 restarts.append('antigravity-sidecar')
-            rebuilt = False
-            build_error = None
             if need_mcp_rebuild:
-                # Persist pendingMcpRebuild immediately after fast-forward so an interrupted install/build still recovers on the same SHA.
-                _save_update_state({
+                # Durably persist pendingMcpRebuild BEFORE fast-forwarding so unwritable state fails closed without advancing HEAD.
+                save(STATE / 'update-state.json', {
                     'status': 'partial',
                     'from': head[:12],
                     'commit': upstream[:12],
@@ -1698,6 +1695,10 @@ def update_repo(c=None, check_only=False, git_runner=None, rebuild_fn=None):
                     'lastCheckAt': now,
                     'lastUpdateAt': now,
                 })
+            git_cmd(['merge', '--ff-only', '--quiet', upstream], timeout=20)
+            rebuilt = False
+            build_error = None
+            if need_mcp_rebuild:
                 try:
                     (rebuild_fn or _rebuild_gemini_mcp)(install_deps=deps_changed)
                     rebuilt = True
