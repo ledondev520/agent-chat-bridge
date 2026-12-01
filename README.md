@@ -10,7 +10,7 @@
 
 - **独立额度拉满**：网页版 Gemini 与 Antigravity 额度独立，内置 `gemini-mcp/` 把网页额度直接拉进本地仓库并打通四端。
 - **推荐分工**：**Antigravity** 主开发 · **Gemini Web（推荐 Neon）** 调研 / Markdown / 次开发 · **Codex** 独立 Code Review。
-- **安全合规**：仅走各端官方扩展与 CLI（Google Custom Connectors OAuth 2.1、Antigravity [Sidecars](https://antigravity.google/docs/sidecars)、Codex/Claude CLI）；**无网页自动化、无模拟键鼠、不写应用私有库**（请在合法账号与授权范围内遵守各平台条款）。
+- **自动升级与安全合规**：Git 克隆安装后默认每 6 小时后台静默检查并 `git pull --ff-only`（有本地改动或分叉自动跳过，绝不覆盖配置与未提交修改），`gemini-mcp/` 变更时自动重编并在空闲时优雅热重启 `gemini-web serve`；也支持手动 `agent-chat-bridge update [--check]` 或 `"auto_update": false` 关闭。全程仅走各端官方扩展与 CLI（Google Custom Connectors OAuth 2.1、Antigravity [Sidecars](https://antigravity.google/docs/sidecars)、Codex/Claude CLI）；**无网页自动化、无模拟键鼠、不写应用私有库**（请在合法账号与授权范围内遵守各平台条款）。
 
 ## 快速上手（直接让你的 Agent 帮你配）
 
@@ -52,10 +52,10 @@
    agent-chat-bridge gemini-web doctor
    agent-chat-bridge gemini-web serve
    ```
-   完成后向用户交付手动步骤：打开 [gemini.google.com/customize/connectors](https://gemini.google.com/customize/connectors) → **+ Custom** → 填 `https://<隧道域名>/mcp`（Client ID/Secret 留空）→ 用 `~/.devspace/auth.json` 的 `ownerToken` 批准 → 对话中 `@Gemini Workspace`，首次调用 `Bridge send` 点击同意（可按需设为「始终允许」）。回合外回信会落盘 `receipts/web-inbox/` 并弹 macOS 通知，下次调任意工具自动带入。
+   完成后向用户交付手动步骤：打开 [gemini.google.com/customize/connectors](https://gemini.google.com/customize/connectors) → **+ Custom** → 填 `https://<隧道域名>/mcp`（Client ID/Secret 留空）→ 用 `~/.devspace/auth.json` 的 `ownerToken` 批准 → 对话中 `@Gemini Workspace`，首次调用 `Bridge send` 点击同意（可按需设为「始终允许」）。多窗口并行时按任务名区分 `channel`（如 `repo-taskA`），未绑定窗口仅收到非破坏性未读提醒，绝不截胡其他窗口回信；回合外回信落盘 `receipts/web-inbox/` 并弹 macOS 通知。
 5. **（征得同意后）向 `AGENTS.md` / `GEMINI.md` / `CLAUDE.md` 追加两行协作规则**
    ```markdown
-   - 跨端互发用 `agent-chat-bridge`（单向 `--wait` 核对 `waitStatus == "replied"`，双向附 `--from-side`/`--from-chat`）。
+   - 跨端互发用 `agent-chat-bridge`（单向 `--wait` 核对 `waitStatus == "replied"`，双向附 `--from-side`/`--from-chat`；Gemini Web 优先用 MCP `bridge_send` / `bridge_wait` 并按任务设置独立 `channel`）。
    - 收到 `[reply-to:gemini-web:<UUID>]` 用 `send --to gemini-web --chat <UUID> --from-chat <自身UUID>` 回传；不自动回 ACK。
    ```
 
@@ -68,6 +68,7 @@ agent-chat-bridge send --to codex --wait --message '请审查提交 xxx'
 agent-chat-bridge send --to codex --from-side antigravity --from-chat <AG_UUID> --message '...'
 agent-chat-bridge send --to gemini-web --chat <CHANNEL_UUID> --from-chat <CODEX_UUID> --message '...'
 agent-chat-bridge read --side codex --last 4 && agent-chat-bridge receipt <消息UUID>
+agent-chat-bridge update --check   # 手动检查更新；去掉 --check 立即升级（默认每 6 小时后台自动升级）
 ```
 
 </details>

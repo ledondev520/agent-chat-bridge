@@ -121,10 +121,10 @@ export function buildServerInstructions(
   if (options.bridgeInboxEnabled) {
     parts.push(
       [
-        "For bidirectional collaboration with local Codex, Antigravity, or Claude Code sessions (e.g. code reviews or handoffs), use `bridge_send` and `bridge_wait` instead of calling `agent-chat-bridge` via `run_command`.",
-        "Always pick a stable `channel` name matching the repository or task (for example, `arch0421bu`) so replies route back across turns and subagents.",
+        "For bidirectional collaboration with local Codex, Antigravity, or Claude Code sessions (e.g. code reviews or handoffs), ALWAYS use `bridge_send` and `bridge_wait` instead of calling `agent-chat-bridge` via `run_command`.",
+        "Always pick a stable task-scoped `channel` name (for example, `arch0421bu-l0` or `arch0421bu-patrol` when multiple tabs work on one repo) so replies route cleanly across turns without colliding with other Gemini Web windows.",
         `Keep \`wait: true\` (default) on \`bridge_send\`. When it returns \`status: "waiting"\`, keep calling \`bridge_wait\` with the same \`channel\` and \`message_id\` (each call holds up to ${holdSeconds}s and wakes immediately on reply) until you get \`status: "replied"\` or reach a reasonable wait budget (~15 calls).`,
-        "Replies that arrive after a turn ends stay in the local inbox and are automatically appended to your next tool result (or readable anytime via `bridge_wait` with `wait_ms: 0`).",
+        "Offline replies stay in the local inbox without being stolen by unrelated tabs: your bound channel auto-attaches on the next tool call, and unbound turns receive a non-destructive unread hint so you can call `bridge_wait` with `wait_ms: 0` when you own that channel.",
       ].join(" "),
     );
   }

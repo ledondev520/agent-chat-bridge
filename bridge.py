@@ -16,11 +16,14 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import uuid
 from contextlib import contextmanager
 import review_queue
@@ -31,10 +34,12 @@ GEMINI_MCP_DIR = ROOT / 'gemini-mcp'
 SIDES = ('codex', 'antigravity', 'claude', 'gemini-web')
 CLAUDE_PERMISSION_MODES = ('default', 'plan', 'acceptEdits', 'dontAsk', 'auto', 'bypassPermissions')
 UUID = re.compile(r'^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$')
+WEB_CHANNEL_NAMESPACE = bytes.fromhex('3d7b8c109e4a4b2f8c1d5a6e7f8091a2')
 MAX_MESSAGE = 16384
 MAX_RESPONSE = 32 * 1024 * 1024
 CONTEXT_WARN_TOKENS = 260_000
 CLAUDE_RUN_TIMEOUT = 1800
+DEFAULT_AUTO_UPDATE_INTERVAL = 6 * 3600
 
 
 class ResponseTooLarge(RuntimeError):
@@ -119,6 +124,9 @@ def config():
     assignment = c.get('review_assignment')
     if assignment is not None and (not isinstance(assignment, str) or not assignment.strip() or '\n' in assignment):
         raise ValueError('review_assignment must be a non-empty single-line string')
+    auto_update = c.get('auto_update')
+    if auto_update is not None and not isinstance(auto_update, bool):
+        raise ValueError('auto_update must be a boolean')
     return c
 
 
@@ -618,6 +626,56 @@ def send_lock(timeout, error):
         yield
 
 
+def web_channel_uuid(raw_channel):
+    """Deterministic RFC 4122 UUIDv5 matching gemini-mcp/src/bridge-inbox.ts channelNameToUuid."""
+    trimmed = (raw_channel or '').strip() or 'default'
+    lower = trimmed.lower()
+    if UUID.fullmatch(lower):
+        return lower, lower, None
+    clean = re.sub(r'\s+', ' ', re.sub(r'[\r\n\t\[\]]', ' ', trimmed)).strip()[:64] or 'default'
+    digest = bytearray(hashlib.sha1(WEB_CHANNEL_NAMESPACE + f'gemini-web:{clean.lower()}'.encode('utf-8')).digest()[:16])
+    digest[6] = (digest[6] & 0x0f) | 0x50
+    digest[8] = (digest[8] & 0x3f) | 0x80
+    return clean, str(uuid.UUID(bytes=bytes(digest))), f'Gemini Web ({clean})'
+
+
+def default_web_channel_name(cwd=None):
+    override = os.environ.get('AGENT_CHAT_BRIDGE_DEFAULT_CHANNEL', '').strip()
+    if override:
+        return override
+    try:
+        cur = Path(cwd or os.getcwd()).resolve()
+    except OSError:
+        return 'default'
+    home = Path.home().resolve()
+    for candidate in (cur, *cur.parents):
+        if candidate == home or candidate == candidate.parent:
+            break
+        if (candidate / '.git').exists():
+            return candidate.name or 'default'
+    if cur != home and cur != cur.parent and cur.name:
+        return cur.name
+    return 'default'
+
+
+def register_web_channel(channel_uuid, label):
+    if not label or not UUID.fullmatch(str(channel_uuid)):
+        return
+    channels_path = STATE / 'web-inbox' / 'channels.json'
+    try:
+        current = {}
+        if channels_path.is_file():
+            loaded = json.loads(channels_path.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                current = {str(k): str(v) for k, v in loaded.items() if isinstance(v, str)}
+        if current.get(channel_uuid) == label:
+            return
+        current[channel_uuid] = label
+        save(channels_path, current)
+    except (OSError, ValueError):
+        pass
+
+
 def web_inbox_path(chat):
     if not UUID.fullmatch(str(chat)):
         raise ValueError('Target chat ID must be a UUID')
@@ -667,35 +725,39 @@ def append_web_inbox(chat, record):
 
 
 def send(c, to, message, message_id, ag_factory=None, command=run_queue, chat=None, from_chat=None, review=False,
-         from_side=None, claude_dispatch=dispatch_claude):
+         from_side=None, claude_dispatch=dispatch_claude, reload_config=False):
     """Idempotently deliver a message to an existing session and record a sanitized receipt."""
     if to not in SIDES:
         raise ValueError('Target side must be codex, antigravity, claude, or gemini-web')
     if not UUID.fullmatch(message_id):
         raise ValueError('Message ID must be a UUID')
-    target_chat = resolve_chat(c, to, chat)
-    successor = c.get('codex_review_successors', {}).get(target_chat) if to == 'codex' else None
-    retired_target = to == 'codex' and target_chat in c.get('retired_codex_review_chats', [])
-    if retired_target:
-        target_chat = successor or resolve_chat(c, 'codex')
-    if from_chat is not None and not UUID.fullmatch(str(from_chat)):
-        raise ValueError('Sender chat ID must be a UUID')
-    sender_side = resolve_sender_side(c, to, from_chat, from_side)
-    blocked_ag = set(c.get('blocked_antigravity_chats', []))
-    if to == 'antigravity' and target_chat in blocked_ag:
-        raise ValueError(f'Target Antigravity chat {target_chat} is blocked; refusing to communicate')
-    if sender_side == 'antigravity' and from_chat in blocked_ag:
-        raise ValueError(f'Sender Antigravity chat {from_chat} is blocked; refusing to communicate')
-    if not message.strip() or len(message.encode()) > MAX_MESSAGE:
-        raise ValueError('Message must contain 1..16384 UTF-8 bytes; hand off large reports by path')
-    STATE.mkdir(mode=0o700, exist_ok=True)
-    path = STATE / (message_id + '.json')
-    marker = '[agent-bridge:' + message_id + ']'
-    sender_name = chat_name(sender_side, from_chat) if from_chat else None
-    header = direct_header(message_id, from_chat, sender_side, sender_name)
-    reviewers = c.get('codex_review_chats', [c['codex']] if 'codex' in c else [])
-    pooled = to == 'codex' and len(reviewers) > 1 and (chat is None or (retired_target and not successor))
-    with send_lock(3 if pooled else 0, f'Another bridge send is in progress; retry with the SAME ID {message_id}'):
+    # The CLI may have read a previous shift before acquiring the routing lock.
+    may_pool = to == 'codex' and len(c.get('codex_review_chats', [])) > 1 and (
+        chat is None or chat in c.get('retired_codex_review_chats', []))
+    with send_lock(3 if may_pool else 0, f'Another bridge send is in progress; retry with the SAME ID {message_id}'):
+        if reload_config:
+            c = config()
+        target_chat = resolve_chat(c, to, chat)
+        successor = c.get('codex_review_successors', {}).get(target_chat) if to == 'codex' else None
+        retired_target = to == 'codex' and target_chat in c.get('retired_codex_review_chats', [])
+        if retired_target:
+            target_chat = successor or resolve_chat(c, 'codex')
+        if from_chat is not None and not UUID.fullmatch(str(from_chat)):
+            raise ValueError('Sender chat ID must be a UUID')
+        sender_side = resolve_sender_side(c, to, from_chat, from_side)
+        blocked_ag = set(c.get('blocked_antigravity_chats', []))
+        if to == 'antigravity' and target_chat in blocked_ag:
+            raise ValueError(f'Target Antigravity chat {target_chat} is blocked; refusing to communicate')
+        if sender_side == 'antigravity' and from_chat in blocked_ag:
+            raise ValueError(f'Sender Antigravity chat {from_chat} is blocked; refusing to communicate')
+        if not message.strip() or len(message.encode()) > MAX_MESSAGE:
+            raise ValueError('Message must contain 1..16384 UTF-8 bytes; hand off large reports by path')
+        path = STATE / (message_id + '.json')
+        marker = '[agent-bridge:' + message_id + ']'
+        reviewers = c.get('codex_review_chats', [c['codex']] if 'codex' in c else [])
+        pooled = to == 'codex' and len(reviewers) > 1 and (chat is None or (retired_target and not successor))
+        sender_name = chat_name(sender_side, from_chat) if from_chat else None
+        header = direct_header(message_id, from_chat, sender_side, sender_name)
         prior = json.loads(path.read_text()) if path.exists() else None
         if prior and prior.get('routing') in ('review_pool', 'message_pool', 'review_successor') and to == 'codex' and chat == prior.get('requestedChat'):
             target_chat = prior['chat']
@@ -1295,10 +1357,12 @@ def pull_review(c, dest):
     return {'action': 'no_work'}
 
 
-def review_action(c, action, message_id, chat):
-    if chat not in c.get('codex_review_chats', []):
-        raise ValueError('Run this command inside a configured Codex reviewer chat')
+def review_action(c, action, message_id, chat, reload_config=False):
     with send_lock(5, 'Bridge busy; retry the same review operation'):
+        if reload_config:
+            c = config()
+        if chat not in c.get('codex_review_chats', []):
+            raise ValueError('Run this command inside a configured Codex reviewer chat')
         if action == 'review-pull':
             return pull_review(c, chat)
         if not UUID.fullmatch(message_id):
@@ -1376,10 +1440,367 @@ def _find_node():
     raise RuntimeError(f'Gemini Web MCP requires Node.js >= 22.19 (< 27){detail}')
 
 
+def _load_optional_config():
+    cfg_path = ROOT / 'config.json'
+    try:
+        loaded = json.loads(cfg_path.read_text(encoding='utf-8'))
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def auto_update_enabled(c=None):
+    if os.environ.get('AGENT_CHAT_BRIDGE_NO_AUTO_UPDATE', '').strip().lower() in ('1', 'true', 'yes', 'on'):
+        return False
+    if isinstance(c, dict) and c.get('auto_update') is False:
+        return False
+    return True
+
+
+def auto_update_interval():
+    raw = os.environ.get('AGENT_CHAT_BRIDGE_UPDATE_INTERVAL', '').strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 10:
+                return val
+        except ValueError:
+            pass
+    return float(DEFAULT_AUTO_UPDATE_INTERVAL)
+
+
+def read_update_state():
+    path = STATE / 'update-state.json'
+    try:
+        loaded = json.loads(path.read_text(encoding='utf-8'))
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_update_state(state):
+    try:
+        save(STATE / 'update-state.json', state)
+    except OSError:
+        pass
+
+
+def _update_lock_busy():
+    lock_path = STATE / 'update.lock'
+    if not lock_path.exists():
+        return False
+    try:
+        with open(lock_path, 'a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+
+
+def _rebuild_gemini_mcp(install_deps=False):
+    node_bin = _find_node()
+    node_dir = str(Path(node_bin).parent)
+    env = os.environ.copy()
+    env['PATH'] = node_dir + os.pathsep + env.get('PATH', '')
+    if install_deps:
+        pm = (shutil.which('pnpm', path=env['PATH']) if (GEMINI_MCP_DIR / 'pnpm-lock.yaml').is_file() else None) or shutil.which('npm', path=env['PATH'])
+        if not pm:
+            raise RuntimeError('npm or pnpm is required to install gemini-mcp dependencies')
+        proc = subprocess.run([pm, 'install'], cwd=GEMINI_MCP_DIR, env=env, capture_output=True, text=True, timeout=180)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or 'gemini-mcp install failed').strip()[-300:])
+    npm_bin = shutil.which('npm', path=env['PATH'])
+    if not npm_bin:
+        raise RuntimeError('npm is required to build gemini-mcp')
+    proc = subprocess.run([npm_bin, 'run', 'build'], cwd=GEMINI_MCP_DIR, env=env, capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or 'gemini-mcp build failed').strip()[-300:])
+
+
+def _run_git(args, timeout=20):
+    env = os.environ.copy()
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    return subprocess.run(['git', *args], cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout, check=True).stdout
+
+
+def update_repo(c=None, check_only=False, git_runner=None, rebuild_fn=None):
+    """Safely check or fast-forward update a git-cloned installation without clobbering local work."""
+    if not (ROOT / '.git').exists():
+        return {'status': 'skipped', 'reason': 'not_git_repo'}
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    git_cmd = git_runner or _run_git
+    now = time.time()
+    prev = read_update_state()
+
+    with open(STATE / 'update.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {'status': 'busy', 'message': 'Another bridge update is already in progress'}
+        try:
+            dirty = git_cmd(['status', '--porcelain', '--untracked-files=no'], timeout=10).strip()
+            if dirty:
+                state = {**prev, 'status': 'dirty', 'lastCheckAt': now,
+                         'message': 'Local tracked changes present; skipping auto-update'}
+                _save_update_state(state)
+                return state
+            git_cmd(['fetch', '--quiet'], timeout=20)
+            head = git_cmd(['rev-parse', 'HEAD'], timeout=5).strip()
+            try:
+                upstream = git_cmd(['rev-parse', '@{u}'], timeout=5).strip()
+            except (OSError, subprocess.SubprocessError):
+                state = {**prev, 'status': 'skipped', 'reason': 'no_upstream',
+                         'commit': head[:12], 'lastCheckAt': now}
+                _save_update_state(state)
+                return state
+            if head == upstream:
+                state = {**prev, 'status': 'up_to_date', 'commit': head[:12], 'lastCheckAt': now}
+                state.pop('error', None)
+                state.pop('message', None)
+                _save_update_state(state)
+                return state
+            counts = git_cmd(['rev-list', '--left-right', '--count', f'{head}...{upstream}'], timeout=5).strip().split()
+            ahead, behind = (int(counts[0]), int(counts[1])) if len(counts) == 2 else (0, 0)
+            if ahead > 0:
+                state = {**prev, 'status': 'diverged', 'commit': head[:12], 'upstream': upstream[:12],
+                         'ahead': ahead, 'behind': behind, 'lastCheckAt': now}
+                _save_update_state(state)
+                return state
+            if check_only:
+                state = {**prev, 'status': 'update_available', 'commit': head[:12], 'upstream': upstream[:12],
+                         'behind': behind, 'lastCheckAt': now}
+                _save_update_state(state)
+                return state
+
+            git_cmd(['merge', '--ff-only', '--quiet', upstream], timeout=20)
+            changed = [line.strip() for line in git_cmd(['diff', '--name-only', head, upstream], timeout=10).splitlines() if line.strip()]
+            mcp_changed = any(f.startswith('gemini-mcp/') for f in changed)
+            sidecar_changed = 'ag_sidecar.py' in changed
+            rebuilt = False
+            build_error = None
+            if mcp_changed and (GEMINI_MCP_DIR / 'node_modules').is_dir():
+                deps_changed = any(f in ('gemini-mcp/package.json', 'gemini-mcp/package-lock.json', 'gemini-mcp/pnpm-lock.yaml') for f in changed)
+                try:
+                    (rebuild_fn or _rebuild_gemini_mcp)(install_deps=deps_changed)
+                    rebuilt = True
+                except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                    build_error = str(e)[:300]
+            restart_required = []
+            if mcp_changed and (GEMINI_MCP_DIR / 'dist/cli.js').is_file():
+                restart_required.append('gemini-web')
+            if sidecar_changed:
+                restart_required.append('antigravity-sidecar')
+            state = {
+                'status': 'partial' if build_error else 'updated',
+                'from': head[:12],
+                'commit': upstream[:12],
+                'changedCount': len(changed),
+                'geminiMcpRebuilt': rebuilt,
+                'restartRequired': restart_required,
+                'lastCheckAt': now,
+                'lastUpdateAt': now,
+            }
+            if build_error:
+                state['geminiMcpBuildError'] = build_error
+            _save_update_state(state)
+            return state
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            detail = getattr(e, 'stderr', None) or str(e)
+            state = {**prev, 'status': 'error', 'lastCheckAt': now, 'error': str(detail).strip()[:240]}
+            _save_update_state(state)
+            return state
+
+
+def maybe_spawn_auto_update(c=None, spawner=None):
+    """Non-blocking periodic background update trigger (at most once per interval)."""
+    if not (ROOT / '.git').exists() or not auto_update_enabled(c):
+        return False
+    now = time.time()
+    interval = auto_update_interval()
+    prev_check = float(read_update_state().get('lastCheckAt') or 0)
+    stamp = STATE / 'update.stamp'
+    try:
+        prev_check = max(prev_check, stamp.stat().st_mtime)
+    except OSError:
+        pass
+    if now - prev_check < interval:
+        return False
+    try:
+        STATE.mkdir(mode=0o700, exist_ok=True)
+        stamp.touch(mode=0o600, exist_ok=True)
+        os.utime(stamp, (now, now))
+    except OSError:
+        return False
+    env = os.environ.copy()
+    cmd = [sys.executable, str(Path(__file__).resolve()), '_auto-update']
+    if spawner is not None:
+        spawner(cmd, env=env)
+        return True
+    if STATE != ROOT / 'receipts':
+        return False
+    if hasattr(os, 'posix_spawn'):
+        os.posix_spawn(
+            sys.executable,
+            cmd,
+            env,
+            file_actions=[
+                (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+                (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
+                (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0),
+            ],
+        )
+        return True
+    subprocess.Popen(
+        cmd,
+        cwd=ROOT,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    return True
+
+
+def _devspace_healthz_target(env):
+    host, port = '127.0.0.1', 7676
+    cfg_dir_raw = env.get('DEVSPACE_CONFIG_DIR', '').strip()
+    candidates = [Path(cfg_dir_raw).expanduser()] if cfg_dir_raw else [
+        Path.home() / '.config/gemini-workspace',
+        Path.home() / '.devspace',
+    ]
+    for d in candidates:
+        for name in ('config.jsonc', 'config.json'):
+            cfg_file = d / name
+            if not cfg_file.is_file():
+                continue
+            try:
+                stripped = re.sub(r'(?m)^\s*//.*$', '', cfg_file.read_text(encoding='utf-8'))
+                data = json.loads(stripped)
+                srv = data.get('server') if isinstance(data.get('server'), dict) else data
+                if isinstance(srv.get('host'), str) and srv['host'].strip():
+                    host = srv['host'].strip()
+                if isinstance(srv.get('port'), int) and 1 <= srv['port'] <= 65535:
+                    port = srv['port']
+            except (OSError, ValueError):
+                pass
+            break
+    port_override = (env.get('DEVSPACE_LISTEN_PORT') or env.get('SYNREX_CORE_LISTEN_PORT') or '').strip()
+    if port_override.isdigit() and 1 <= int(port_override) <= 65535:
+        port = int(port_override)
+    if host in ('0.0.0.0', '::'):
+        host = '127.0.0.1'
+    return host, port
+
+
+def _wait_healthz_idle(host, port, timeout=60):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    url = f'http://{host}:{port}/healthz'
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with opener.open(url, timeout=2) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+            if int(data.get('inFlightCalls', 0)) <= 0:
+                return
+        except (OSError, ValueError, urllib.error.URLError):
+            return
+        time.sleep(1.0)
+
+
+def _file_mtime(path):
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _serve_gemini_web_supervised(node_bin, cmd, env, extra_args):
+    """Run gemini-mcp serve with background auto-updates and graceful idle hot-reload."""
+    dist_cli = GEMINI_MCP_DIR / 'dist/cli.js'
+    bridge_file = Path(__file__).resolve()
+    host, port = _devspace_healthz_target(env)
+    stop = False
+    current_child = None
+
+    def handle_stop(signum, _frame):
+        nonlocal stop
+        stop = True
+        if current_child is not None and current_child.poll() is None:
+            try:
+                current_child.send_signal(signum)
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+
+    while not stop:
+        launch_dist_mtime = _file_mtime(dist_cli)
+        launch_bridge_mtime = _file_mtime(bridge_file)
+        current_child = subprocess.Popen(cmd, cwd=GEMINI_MCP_DIR, env=env)
+        reload_reason = None
+
+        while not stop:
+            rc = current_child.poll()
+            if rc is not None:
+                return rc
+            try:
+                maybe_spawn_auto_update(_load_optional_config())
+            except OSError:
+                pass
+            now = time.time()
+            cur_bridge_mtime = _file_mtime(bridge_file)
+            cur_dist_mtime = _file_mtime(dist_cli)
+            if not _update_lock_busy() and dist_cli.is_file():
+                if cur_bridge_mtime > launch_bridge_mtime and now - cur_bridge_mtime >= 1.0:
+                    reload_reason = 'bridge'
+                    break
+                if cur_dist_mtime > launch_dist_mtime and now - cur_dist_mtime >= 1.0:
+                    reload_reason = 'mcp'
+                    break
+            time.sleep(2.0)
+
+        if stop:
+            break
+
+        _wait_healthz_idle(host, port, timeout=60)
+        if current_child.poll() is None:
+            try:
+                current_child.terminate()
+                current_child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                current_child.kill()
+                current_child.wait(timeout=5)
+            except OSError:
+                pass
+
+        if reload_reason == 'bridge':
+            os.execvpe(sys.executable, [sys.executable, str(bridge_file), 'gemini-web', 'serve', *extra_args], os.environ)
+
+    if current_child is not None and current_child.poll() is None:
+        try:
+            current_child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            current_child.kill()
+            current_child.wait(timeout=5)
+    return 0
+
+
 def run_gemini_web(action, extra_args=()):
     """Manage the bundled gemini-mcp server with AGENT_CHAT_BRIDGE_BIN bound to this bridge.py."""
     if not (GEMINI_MCP_DIR / 'package.json').is_file():
         raise RuntimeError(f'Bundled gemini-mcp directory not found at {GEMINI_MCP_DIR}')
+    extra_list = list(extra_args)
+    no_auto = False
+    if action == 'serve' and '--no-auto-update' in extra_list:
+        extra_list = [a for a in extra_list if a != '--no-auto-update']
+        no_auto = True
     node_bin = _find_node()
     node_dir = str(Path(node_bin).parent)
     env = os.environ.copy()
@@ -1405,7 +1826,7 @@ def run_gemini_web(action, extra_args=()):
         if build_proc.returncode != 0:
             return build_proc.returncode
         proc = subprocess.run(
-            [node_bin, '--import', silence_import, str(dist_cli), 'init', *extra_args],
+            [node_bin, '--import', silence_import, str(dist_cli), 'init', *extra_list],
             cwd=GEMINI_MCP_DIR, env=env,
         )
         return proc.returncode
@@ -1413,10 +1834,12 @@ def run_gemini_web(action, extra_args=()):
     if not dist_cli.is_file():
         raise RuntimeError('Gemini Web MCP is not built yet; run: agent-chat-bridge gemini-web setup --public-url https://<your-tunnel-host>')
 
-    cmd = [node_bin, '--import', silence_import, str(dist_cli), action, *extra_args]
+    cmd = [node_bin, '--import', silence_import, str(dist_cli), action, *extra_list]
     if action == 'serve':
-        os.chdir(GEMINI_MCP_DIR)
-        os.execvpe(node_bin, cmd, env)
+        if no_auto or not auto_update_enabled(_load_optional_config()):
+            os.chdir(GEMINI_MCP_DIR)
+            os.execvpe(node_bin, cmd, env)
+        return _serve_gemini_web_supervised(node_bin, cmd, env, extra_list)
     proc = subprocess.run(cmd, cwd=GEMINI_MCP_DIR, env=env)
     return proc.returncode
 
@@ -1425,6 +1848,15 @@ def main():
     """Parse CLI subcommands and print JSON results."""
     if len(sys.argv) >= 6 and sys.argv[1] == '_claude-run':
         _claude_run(sys.argv[2:])
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == '_auto-update':
+        with contextlib.suppress(OSError):
+            os.setsid()
+        with contextlib.suppress(OSError):
+            os.chdir(ROOT)
+        c = _load_optional_config()
+        if auto_update_enabled(c):
+            update_repo(c)
         return
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
@@ -1452,11 +1884,19 @@ def main():
     gw = sub.add_parser('gemini-web', help='Manage the bundled Gemini Web Custom MCP server (setup/serve/doctor/config)')
     gw.add_argument('gw_action', choices=('setup', 'serve', 'doctor', 'config'))
     gw.add_argument('gw_args', nargs=argparse.REMAINDER)
+    upd = sub.add_parser('update', help='Check or fast-forward update agent-chat-bridge from git upstream')
+    upd.add_argument('--check', action='store_true', help='Check for upstream updates without modifying local files')
     args = parser.parse_args()
     if args.action == 'gemini-web':
         code = run_gemini_web(args.gw_action, args.gw_args)
         if code:
             sys.exit(code)
+        return
+    if args.action == 'update':
+        result = update_repo(_load_optional_config(), check_only=args.check)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if result.get('status') in ('error', 'partial'):
+            sys.exit(1)
         return
     c = config()
     if args.action == 'doctor':
@@ -1504,6 +1944,9 @@ def main():
             web_chat = resolve_chat(c, 'gemini-web')
             result['geminiWeb'] = {'chat': web_chat, 'transport': 'web-inbox',
                                    'chatName': chat_name('gemini-web', web_chat)}
+        upd_state = read_update_state()
+        if (ROOT / '.git').exists() or upd_state:
+            result['update'] = {'autoUpdate': auto_update_enabled(c), **upd_state}
     elif args.action == 'model':
         result = model_evidence(open_antigravity().read(resolve_chat(c, 'antigravity', args.chat), last=1))
     elif args.action == 'read':
@@ -1524,15 +1967,26 @@ def main():
     elif args.action == 'wait':
         result = wait_reply(c, args.id, timeout=args.timeout)
     elif args.action.startswith('review-'):
-        result = review_action(c, args.action, getattr(args, 'id', None), os.environ.get('CODEX_THREAD_ID'))
+        result = review_action(c, args.action, getattr(args, 'id', None), os.environ.get('CODEX_THREAD_ID'), reload_config=True)
     else:
         if args.wait:
             if args.to == 'gemini-web':
                 raise ValueError('wait is not supported for gemini-web targets; Gemini Web replies arrive via inbound bridge send')
             _validate_timeout(args.wait_timeout)
         text = args.file.read_text() if args.file else args.message
+        from_chat, from_side = args.from_chat, args.from_side
+        auto_web_channel = None
+        if (args.to != 'gemini-web' and from_chat is None and from_side is None
+                and os.environ.get('AGENT_CHAT_BRIDGE_DEFAULT_FROM_SIDE', '').strip() == 'gemini-web'):
+            ch_name, ch_uuid, ch_label = web_channel_uuid(default_web_channel_name())
+            if ch_label:
+                register_web_channel(ch_uuid, ch_label)
+            from_chat, from_side, auto_web_channel = ch_uuid, 'gemini-web', ch_name
         result = send(c, args.to, text, args.id or str(uuid.uuid4()), chat=args.chat,
-                      from_chat=args.from_chat, review=args.review, from_side=args.from_side)
+                      from_chat=from_chat, review=args.review, from_side=from_side, reload_config=True)
+        if auto_web_channel:
+            result = dict(result, autoReplyChannel=auto_web_channel,
+                          hint=f'Auto-attached gemini-web return channel "{auto_web_channel}"; prefer MCP bridge_send/bridge_wait for automatic reply waiting.')
         if args.wait:
             if result.get('status') == 'unknown':
                 result = dict(result, waitStatus='skipped')
@@ -1541,6 +1995,10 @@ def main():
                       file=sys.stderr, flush=True)
                 result = wait_reply(c, result['id'], timeout=args.wait_timeout)
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    try:
+        maybe_spawn_auto_update(c)
+    except OSError:
+        pass
 
 
 if __name__ == '__main__':

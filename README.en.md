@@ -10,7 +10,7 @@ A local macOS bridge connecting **Antigravity**, **Codex**, **Claude Code**, and
 
 - **Use separate quotas together**: Gemini Web and Antigravity have independent quotas; the bundled `gemini-mcp/` brings Gemini Web into your local repo and links all four sides bidirectionally.
 - **Recommended split**: **Antigravity** for primary coding · **Gemini Web (Neon recommended)** for research, Markdown, and secondary coding · **Codex** for independent code review.
-- **Safe & compliant**: Uses only official extension points & CLIs (Google Custom Connectors OAuth 2.1, Antigravity [Sidecars](https://antigravity.google/docs/sidecars), Codex/Claude CLIs). **No browser automation, no UI/mouse scripting, no private DB writes** (follow each platform's ToS).
+- **Auto-update & safe compliance**: Git-cloned installs silently check upstream every 6 hours and fast-forward safely (`git pull --ff-only`, skipping dirty/diverged checkouts without touching configs), auto-rebuild `gemini-mcp/`, and gracefully hot-reload `gemini-web serve` once idle (manual `agent-chat-bridge update [--check]`, opt-out via `"auto_update": false`). Uses only official extension points & CLIs (Google Custom Connectors OAuth 2.1, Antigravity [Sidecars](https://antigravity.google/docs/sidecars), Codex/Claude CLIs). **No browser automation, no UI/mouse scripting, no private DB writes** (follow each platform's ToS).
 
 ## Quick Start (Let Your Agent Set It Up)
 
@@ -52,10 +52,10 @@ Clone https://github.com/ledondev520/agent-chat-bridge and follow the "Agent Set
    agent-chat-bridge gemini-web doctor
    agent-chat-bridge gemini-web serve
    ```
-   Hand off manual browser clicks to the user: open [gemini.google.com/customize/connectors](https://gemini.google.com/customize/connectors) → **+ Custom** → `https://<your-host>/mcp` (leave Client ID/Secret empty) → approve with `ownerToken` from `~/.devspace/auth.json` → mention `@Gemini Workspace` in chat and click Allow on first tool calls (or switch `Bridge send` / `Bridge wait` to "Always allow"). Offline replies persist in `receipts/web-inbox/` with a macOS notification and auto-attach on the next tool call.
+   Hand off manual browser clicks to the user: open [gemini.google.com/customize/connectors](https://gemini.google.com/customize/connectors) → **+ Custom** → `https://<your-host>/mcp` (leave Client ID/Secret empty) → approve with `ownerToken` from `~/.devspace/auth.json` → mention `@Gemini Workspace` in chat and click Allow on first tool calls (or switch `Bridge send` / `Bridge wait` to "Always allow"). Use task-scoped `channel` names (e.g., `repo-taskA`) across parallel tabs so unbound windows only receive a non-destructive unread hint and never steal another tab's replies; offline replies persist in `receipts/web-inbox/` with a macOS notification.
 5. **(With user approval) Append 2-line rule to `AGENTS.md` / `GEMINI.md` / `CLAUDE.md`**
    ```markdown
-   - Use `agent-chat-bridge` for handoffs (`--wait` for sync `waitStatus == "replied"`, or `--from-side`/`--from-chat` for async push).
+   - Use `agent-chat-bridge` for handoffs (`--wait` for sync `waitStatus == "replied"`, or `--from-side`/`--from-chat` for async push; in Gemini Web prefer MCP `bridge_send` / `bridge_wait` with a task-scoped `channel`).
    - Reply to `[reply-to:gemini-web:<UUID>]` via `send --to gemini-web --chat <UUID> --from-chat <YOUR_UUID>`; no auto-ACKs.
    ```
 
@@ -66,6 +66,7 @@ agent-chat-bridge send --to codex --wait --message 'Please review commit xxx'
 agent-chat-bridge send --to codex --from-side antigravity --from-chat <AG_UUID> --message '...'
 agent-chat-bridge send --to gemini-web --chat <CHANNEL_UUID> --from-chat <CODEX_UUID> --message '...'
 agent-chat-bridge read --side codex --last 4 && agent-chat-bridge receipt <MESSAGE_UUID>
+agent-chat-bridge update --check   # Check upstream; omit --check to update now (auto-checks every 6h by default)
 ```
 
 </details>

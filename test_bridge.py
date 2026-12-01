@@ -2,6 +2,7 @@
 import contextlib
 import copy
 import fcntl
+import io
 import json
 import sqlite3
 import tempfile
@@ -536,6 +537,198 @@ class Tests(unittest.TestCase):
             self.assertEqual(captured['cmd'][2], str(fake_mcp / 'bin/silence-sqlite-warning.js'))
             self.assertEqual(captured['cmd'][3:], [str(fake_mcp / 'dist/cli.js'), 'doctor', '--verbose'])
             self.assertEqual(captured['env']['AGENT_CHAT_BRIDGE_BIN'], str(Path(bridge.__file__).resolve()))
+
+    def test_web_channel_uuid_parity_and_cli_default_from_side_fallback(self):
+        name, uid, label = bridge.web_channel_uuid('arch0421bu')
+        self.assertEqual(name, 'arch0421bu')
+        self.assertEqual(uid, '1b24d934-ad55-5c87-b50b-f5afa5385d71')
+        self.assertEqual(label, 'Gemini Web (arch0421bu)')
+        self.assertEqual(bridge.web_channel_uuid('ARCH0421BU')[1], uid)
+
+        # CLI send under AGENT_CHAT_BRIDGE_DEFAULT_FROM_SIDE=gemini-web auto-attaches return channel
+        # when caller omitted --from-chat/--from-side, while preserving explicit --from-chat.
+        captured = []
+
+        def fake_send(c, to, text, mid, **kw):
+            captured.append((to, text, mid, kw))
+            return {'id': mid, 'to': to, 'chat': self.c['codex'], 'status': 'queued',
+                    'replyTo': {'side': kw['from_side'], 'chat': kw['from_chat']} if kw.get('from_chat') else None}
+
+        fake_cfg_path = Path(self.tmp.name) / 'config.json'
+        fake_cfg_path.write_text(json.dumps(self.c), encoding='utf-8')
+        buf = io.StringIO()
+        env = {'AGENT_CHAT_BRIDGE_DEFAULT_FROM_SIDE': 'gemini-web',
+               'AGENT_CHAT_BRIDGE_DEFAULT_CHANNEL': 'arch0421bu',
+               'AGENT_CHAT_BRIDGE_NO_AUTO_UPDATE': '1'}
+        with (patch.object(bridge, 'ROOT', Path(self.tmp.name)),
+              patch.object(bridge, 'send', side_effect=fake_send),
+              patch.dict(bridge.os.environ, env, clear=False),
+              patch.object(bridge.sys, 'argv', ['bridge.py', 'send', '--to', 'codex', '--message', 'please review']),
+              patch('sys.stdout', buf)):
+            bridge.main()
+        out = json.loads(buf.getvalue())
+        self.assertEqual(captured[0][3]['from_side'], 'gemini-web')
+        self.assertEqual(captured[0][3]['from_chat'], uid)
+        self.assertEqual(out['autoReplyChannel'], 'arch0421bu')
+        self.assertIn('bridge_send', out['hint'])
+        channels = json.loads((bridge.STATE / 'web-inbox/channels.json').read_text(encoding='utf-8'))
+        self.assertEqual(channels[uid], 'Gemini Web (arch0421bu)')
+
+        # Explicit --from-chat is NOT overridden by the gemini-web env fallback.
+        captured.clear()
+        buf = io.StringIO()
+        with (patch.object(bridge, 'ROOT', Path(self.tmp.name)),
+              patch.object(bridge, 'send', side_effect=fake_send),
+              patch.dict(bridge.os.environ, env, clear=False),
+              patch.object(bridge.sys, 'argv', ['bridge.py', 'send', '--to', 'codex', '--from-chat', self.c['antigravity'], '--message', 'explicit']),
+              patch('sys.stdout', buf)):
+            bridge.main()
+        self.assertEqual(captured[0][3]['from_chat'], self.c['antigravity'])
+        self.assertIsNone(captured[0][3]['from_side'])
+        self.assertNotIn('autoReplyChannel', json.loads(buf.getvalue()))
+
+    def test_update_repo_real_git_flow_and_auto_update_throttling(self):
+        # Non-git directory skips cleanly.
+        with patch.object(bridge, 'ROOT', Path(self.tmp.name)):
+            self.assertEqual(bridge.update_repo(), {'status': 'skipped', 'reason': 'not_git_repo'})
+
+        base = Path(self.tmp.name) / 'git-test'
+        remote = base / 'origin.git'
+        work = base / 'upstream-work'
+        clone = base / 'install'
+        base.mkdir()
+
+        def g(cwd, *args):
+            env = {**bridge.os.environ, 'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 't@example.com',
+                   'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 't@example.com'}
+            return bridge.subprocess.run(['git', *args], cwd=cwd, env=env, capture_output=True, text=True, check=True).stdout.strip()
+
+        g(base, 'init', '--bare', str(remote))
+        g(base, 'clone', str(remote), str(work))
+        (work / 'bridge.py').write_text('# v1\n', encoding='utf-8')
+        (work / 'ag_sidecar.py').write_text('# sidecar v1\n', encoding='utf-8')
+        (work / 'gemini-mcp').mkdir()
+        (work / 'gemini-mcp/package.json').write_text('{"name":"mcp","version":"1.0.0"}\n', encoding='utf-8')
+        g(work, 'add', '.')
+        g(work, 'commit', '-m', 'init')
+        g(work, 'push', 'origin', 'HEAD')
+        g(base, 'clone', str(remote), str(clone))
+        # Untracked local config/receipts must NOT trigger dirty status.
+        (clone / 'config.json').write_text('{}', encoding='utf-8')
+        (clone / 'gemini-mcp/node_modules').mkdir(parents=True)
+        (clone / 'gemini-mcp/dist').mkdir(parents=True)
+        (clone / 'gemini-mcp/dist/cli.js').write_text('// built\n', encoding='utf-8')
+
+        rebuilds = []
+        with patch.object(bridge, 'ROOT', clone), patch.object(bridge, 'GEMINI_MCP_DIR', clone / 'gemini-mcp'):
+            self.assertEqual(bridge.update_repo()['status'], 'up_to_date')
+
+            # Push upstream update touching bridge.py + gemini-mcp/src
+            (work / 'bridge.py').write_text('# v2\n', encoding='utf-8')
+            (work / 'gemini-mcp/src').mkdir(parents=True, exist_ok=True)
+            (work / 'gemini-mcp/src/server.ts').write_text('// v2\n', encoding='utf-8')
+            g(work, 'add', '.')
+            g(work, 'commit', '-m', 'v2')
+            g(work, 'push', 'origin', 'HEAD')
+
+            chk = bridge.update_repo(check_only=True)
+            self.assertEqual(chk['status'], 'update_available')
+            self.assertEqual(chk['behind'], 1)
+            self.assertEqual((clone / 'bridge.py').read_text(encoding='utf-8'), '# v1\n')
+
+            # Dirty tracked file refuses auto-update without clobbering local work.
+            (clone / 'bridge.py').write_text('# local edit\n', encoding='utf-8')
+            self.assertEqual(bridge.update_repo()['status'], 'dirty')
+            self.assertEqual((clone / 'bridge.py').read_text(encoding='utf-8'), '# local edit\n')
+            g(clone, 'checkout', '--', 'bridge.py')
+
+            # Clean fast-forward update pulls code, rebuilds gemini-mcp, and persists 0600 state.
+            upd = bridge.update_repo(rebuild_fn=lambda install_deps=False: rebuilds.append(install_deps))
+            self.assertEqual(upd['status'], 'updated')
+            self.assertTrue(upd['geminiMcpRebuilt'])
+            self.assertEqual(rebuilds, [False])
+            self.assertEqual(upd['restartRequired'], ['gemini-web'])
+            self.assertEqual((clone / 'bridge.py').read_text(encoding='utf-8'), '# v2\n')
+            self.assertEqual((bridge.STATE / 'update-state.json').stat().st_mode & 0o777, 0o600)
+
+            # Dependency + sidecar change triggers install_deps=True and flags antigravity-sidecar.
+            (work / 'gemini-mcp/package.json').write_text('{"name":"mcp","version":"1.0.1"}\n', encoding='utf-8')
+            (work / 'ag_sidecar.py').write_text('# sidecar v2\n', encoding='utf-8')
+            g(work, 'add', '.')
+            g(work, 'commit', '-m', 'v3')
+            g(work, 'push', 'origin', 'HEAD')
+            upd2 = bridge.update_repo(rebuild_fn=lambda install_deps=False: rebuilds.append(install_deps))
+            self.assertEqual(upd2['status'], 'updated')
+            self.assertEqual(rebuilds, [False, True])
+            self.assertEqual(upd2['restartRequired'], ['gemini-web', 'antigravity-sidecar'])
+
+            # Diverged local branch fails closed safely.
+            (clone / 'bridge.py').write_text('# local commit\n', encoding='utf-8')
+            g(clone, 'add', 'bridge.py')
+            g(clone, 'commit', '-m', 'local')
+            (work / 'bridge.py').write_text('# v4\n', encoding='utf-8')
+            g(work, 'add', 'bridge.py')
+            g(work, 'commit', '-m', 'v4')
+            g(work, 'push', 'origin', 'HEAD')
+            div = bridge.update_repo()
+            self.assertEqual(div['status'], 'diverged')
+            self.assertEqual(div['ahead'], 1)
+            self.assertEqual(div['behind'], 1)
+
+            # maybe_spawn_auto_update respects opt-out, spawns once when stale, and throttles next call.
+            spawned = []
+            self.assertFalse(bridge.maybe_spawn_auto_update({'auto_update': False}, spawner=lambda cmd, env: spawned.append((cmd, env))))
+            (bridge.STATE / 'update-state.json').unlink(missing_ok=True)
+            (bridge.STATE / 'update.stamp').unlink(missing_ok=True)
+            with patch.dict(bridge.os.environ, {'AGENT_CHAT_BRIDGE_NO_AUTO_UPDATE': ''}, clear=False):
+                self.assertTrue(bridge.maybe_spawn_auto_update({}, spawner=lambda cmd, env: spawned.append((cmd, env))))
+                self.assertFalse(bridge.maybe_spawn_auto_update({}, spawner=lambda cmd, env: spawned.append((cmd, env))))
+                self.assertEqual(len(spawned), 1)
+                self.assertEqual(spawned[0][0][-1], '_auto-update')
+                self.assertNotEqual(spawned[0][1].get('AGENT_CHAT_BRIDGE_NO_AUTO_UPDATE'), '1')
+
+    def test_gemini_web_serve_no_auto_update_and_healthz_idle_wait(self):
+        fake_mcp = Path(self.tmp.name) / 'gemini-mcp'
+        (fake_mcp / 'dist').mkdir(parents=True)
+        (fake_mcp / 'package.json').write_text('{}', encoding='utf-8')
+        (fake_mcp / 'dist/cli.js').write_text('', encoding='utf-8')
+        exec_calls = []
+        with (patch.object(bridge, 'GEMINI_MCP_DIR', fake_mcp),
+              patch.object(bridge, '_find_node', return_value='/usr/local/bin/node'),
+              patch.object(bridge.os, 'chdir'),
+              patch.object(bridge.os, 'execvpe', side_effect=lambda b, c, e: exec_calls.append((b, c, e)))):
+            bridge.run_gemini_web('serve', ['--no-auto-update'])
+        self.assertEqual(len(exec_calls), 1)
+        self.assertNotIn('--no-auto-update', exec_calls[0][1])
+
+        # _wait_healthz_idle waits while inFlightCalls > 0 and returns immediately once 0.
+        import http.server
+        import threading
+        calls = {'n': 0}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                calls['n'] += 1
+                body = json.dumps({'ok': True, 'inFlightCalls': 1 if calls['n'] == 1 else 0}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with patch.object(bridge.time, 'sleep'):
+                bridge._wait_healthz_idle('127.0.0.1', port, timeout=5)
+            self.assertEqual(calls['n'], 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == '__main__':

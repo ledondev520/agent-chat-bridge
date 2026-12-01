@@ -29,6 +29,7 @@ const VALID_TARGET_SIDES = new Set(["codex", "antigravity", "claude"]);
 const MAX_READ_CHUNK_BYTES = 512 * 1024;
 const MAX_PIGGYBACK_MESSAGES = 5;
 const MAX_PIGGYBACK_CHARS = 8_000;
+const MAX_TRACKED_SESSIONS = 128;
 const IDLE_NOTIFY_DELAY_MS = 1_500;
 const WAIT_POLL_INTERVAL_MS = 500;
 const SEND_TIMEOUT_MS = 30_000;
@@ -216,6 +217,8 @@ export class BridgeInbox {
   private readonly holdMs: number;
   private readonly notifyEnabled: boolean;
   private readonly activeWaiters = new Map<string, Set<() => void>>();
+  private readonly sessionChannels = new Map<string, Set<string>>();
+  private readonly hintedOffsets = new Map<string, Map<string, { ino: number; offset: number }>>();
   private readonly notifiedOffsets = new Map<string, { ino: number; offset: number }>();
   private readonly notifyTimers = new Map<string, NodeJS.Timeout>();
   private readonly activeChildren = new Set<ChildProcess>();
@@ -272,7 +275,16 @@ export class BridgeInbox {
       for (const cb of callbacks) cb();
     }
     this.activeWaiters.clear();
+    this.sessionChannels.clear();
+    this.hintedOffsets.clear();
     this.database.close();
+  }
+
+  dropMcpSession(mcpSessionId: string | undefined): void {
+    const key = mcpSessionId?.trim();
+    if (!key) return;
+    this.sessionChannels.delete(key);
+    this.hintedOffsets.delete(key);
   }
 
   isBridgeTool(name: string): boolean {
@@ -283,6 +295,7 @@ export class BridgeInbox {
     name: string,
     rawArgs: Record<string, unknown> | undefined,
     signal?: AbortSignal,
+    mcpSessionId?: string,
   ): Promise<BridgeToolCallResult> {
     if (this.closed) {
       return errorResult("Bridge inbox is shutting down.");
@@ -290,10 +303,10 @@ export class BridgeInbox {
     const args = rawArgs ?? {};
     try {
       if (name === "bridge_send") {
-        return await this.handleSend(args, signal);
+        return await this.handleSend(args, signal, mcpSessionId);
       }
       if (name === "bridge_wait") {
-        return await this.handleWait(args, signal);
+        return await this.handleWait(args, signal, mcpSessionId);
       }
       return errorResult(`Unknown bridge tool: ${name}`);
     } catch (error) {
@@ -301,30 +314,42 @@ export class BridgeInbox {
     }
   }
 
-  /** Drains unread messages from channels without active bridge_wait listeners so regular tool calls surface offline replies. */
-  drainIdleUnreadNotices(): string {
+  /**
+   * Surfaces idle unread inbox replies on regular tool calls without cross-tab theft:
+   * channels bound to this MCP session are drained normally; unbound channels only emit
+   * a one-time non-destructive unread hint so another Gemini Web window never loses replies.
+   */
+  drainIdleUnreadNotices(mcpSessionId?: string): string {
     if (this.closed) return "";
     if (this.hasWaiter("*")) return "";
+    const sessionKey = mcpSessionId?.trim() || "";
+    const boundChannels = sessionKey ? this.sessionChannels.get(sessionKey) : undefined;
     const collected: BridgeInboxMessage[] = [];
+    const hintLines: string[] = [];
     let hasMore = false;
     let totalChars = 0;
 
     for (const uuid of this.listInboxChannelUuids()) {
       if (this.hasWaiter(uuid)) continue;
-      const remainingSlots = MAX_PIGGYBACK_MESSAGES - collected.length;
-      if (remainingSlots <= 0 || totalChars >= MAX_PIGGYBACK_CHARS) {
-        if (this.hasUnreadBytes(uuid)) hasMore = true;
-        break;
+      if (boundChannels?.has(uuid)) {
+        const remainingSlots = MAX_PIGGYBACK_MESSAGES - collected.length;
+        if (remainingSlots <= 0 || totalChars >= MAX_PIGGYBACK_CHARS) {
+          if (this.hasUnreadBytes(uuid)) hasMore = true;
+          continue;
+        }
+        const drained = this.drainChannel(uuid, remainingSlots);
+        for (const msg of drained.messages) {
+          collected.push(msg);
+          totalChars += msg.text.length;
+        }
+        if (drained.hasMore) hasMore = true;
+      } else {
+        const hint = this.peekUnreadHint(sessionKey, uuid);
+        if (hint) hintLines.push(hint);
       }
-      const drained = this.drainChannel(uuid, remainingSlots);
-      for (const msg of drained.messages) {
-        collected.push(msg);
-        totalChars += msg.text.length;
-      }
-      if (drained.hasMore) hasMore = true;
     }
 
-    if (collected.length === 0) return "";
+    if (collected.length === 0 && hintLines.length === 0) return "";
     const lines = collected.map((m) => {
       const sender = m.fromName
         ? `${m.fromName} (${m.fromSide ?? "peer"}:${m.fromChat ?? "unknown"})`
@@ -334,12 +359,14 @@ export class BridgeInbox {
     if (hasMore) {
       lines.push("[Bridge Inbox] More unread messages are waiting; call bridge_wait(channel=\"*\", wait_ms=0) to read the rest.");
     }
+    lines.push(...hintLines);
     return `\n\n${lines.join("\n\n")}`;
   }
 
   private async handleSend(
     args: Record<string, unknown>,
     signal?: AbortSignal,
+    mcpSessionId?: string,
   ): Promise<BridgeToolCallResult> {
     const to = typeof args.to === "string" ? args.to.trim() : "";
     if (!VALID_TARGET_SIDES.has(to)) {
@@ -387,6 +414,7 @@ export class BridgeInbox {
     const startedAt = Date.now();
     const receipt = await this.execBridgeJson(cliArgs, SEND_TIMEOUT_MS);
     const elapsedSendMs = Date.now() - startedAt;
+    this.bindSessionChannel(mcpSessionId, channel.uuid);
 
     if (!shouldWait || receipt.status === "unknown") {
       return jsonResult({
@@ -416,12 +444,16 @@ export class BridgeInbox {
   private async handleWait(
     args: Record<string, unknown>,
     signal?: AbortSignal,
+    mcpSessionId?: string,
   ): Promise<BridgeToolCallResult> {
     const rawChannel = typeof args.channel === "string" ? args.channel.trim() : "";
     const isAll = rawChannel === "*";
     const resolved = isAll ? undefined : channelNameToUuid(rawChannel || undefined);
     if (resolved?.label) {
       this.registerChannelLabel(resolved.uuid, resolved.label);
+    }
+    if (resolved) {
+      this.bindSessionChannel(mcpSessionId, resolved.uuid);
     }
 
     const messageId = typeof args.message_id === "string" && args.message_id.trim()
@@ -908,6 +940,86 @@ export class BridgeInbox {
     } catch {
       // Label registration is best-effort and must not break messaging.
     }
+  }
+
+  private bindSessionChannel(mcpSessionId: string | undefined, channelUuid: string): void {
+    const key = mcpSessionId?.trim();
+    if (!key || key === "stateless") return;
+    let set = this.sessionChannels.get(key);
+    if (!set) {
+      if (this.sessionChannels.size >= MAX_TRACKED_SESSIONS) {
+        const oldest = this.sessionChannels.keys().next().value;
+        if (oldest) {
+          this.sessionChannels.delete(oldest);
+          this.hintedOffsets.delete(oldest);
+        }
+      }
+      set = new Set();
+      this.sessionChannels.set(key, set);
+    }
+    set.add(channelUuid);
+  }
+
+  /** Non-destructive unread check for unbound sessions: never advances the SQLite cursor. */
+  private peekUnreadHint(sessionKey: string, channelUuid: string): string | undefined {
+    const filePath = join(this.inboxDir, `${channelUuid}.jsonl`);
+    let st: ReturnType<typeof statSync>;
+    try {
+      st = statSync(filePath);
+    } catch {
+      return undefined;
+    }
+    const ino = Number(st.ino);
+    const size = Number(st.size);
+    const cursor = this.getCursor(channelUuid);
+    const startOffset = cursor.fileIno === ino && cursor.byteOffset <= size ? cursor.byteOffset : 0;
+    if (startOffset >= size) return undefined;
+
+    if (sessionKey) {
+      const seen = this.hintedOffsets.get(sessionKey)?.get(channelUuid);
+      if (seen && seen.ino === ino && seen.offset >= size) {
+        return undefined;
+      }
+    }
+
+    const preview = this.readUnreadChunk(channelUuid, filePath, cursor, 3);
+    if (!preview || preview.messages.length === 0) return undefined;
+
+    if (sessionKey) {
+      let map = this.hintedOffsets.get(sessionKey);
+      if (!map) {
+        if (this.hintedOffsets.size >= MAX_TRACKED_SESSIONS) {
+          const oldest = this.hintedOffsets.keys().next().value;
+          if (oldest) this.hintedOffsets.delete(oldest);
+        }
+        map = new Map();
+        this.hintedOffsets.set(sessionKey, map);
+      }
+      map.set(channelUuid, { ino, offset: size });
+    }
+
+    const latest = preview.messages[preview.messages.length - 1]!;
+    const channelArg = this.lookupChannelArg(channelUuid);
+    const sender = latest.fromName || latest.fromSide || "peer";
+    const countLabel = `${preview.messages.length}${preview.hasMore ? "+" : ""}`;
+    return `[Bridge Inbox] Unread reply waiting in channel "${channelArg}" (${countLabel} from ${sender}). Only if this conversation owns "${channelArg}", call bridge_wait(channel="${channelArg}", wait_ms=0) to read.`;
+  }
+
+  private lookupChannelArg(uuid: string): string {
+    const mapPath = join(this.inboxDir, "channels.json");
+    try {
+      if (existsSync(mapPath)) {
+        const parsed = JSON.parse(readFileSync(mapPath, "utf8")) as Record<string, unknown>;
+        const label = parsed[uuid];
+        if (typeof label === "string" && label.trim()) {
+          const match = /^Gemini Web \((.+)\)$/.exec(label.trim());
+          if (match?.[1]) return match[1];
+        }
+      }
+    } catch {
+      // Fall back to full UUID so bridge_wait still routes accurately.
+    }
+    return uuid;
   }
 
   private lookupChannelName(uuid: string): string {

@@ -332,4 +332,65 @@ if (args[0] === "wait") {
   });
   t.after(() => reopened.close());
   assert.equal(reopened.drainIdleUnreadNotices(), "");
+
+  // 6. Multi-window isolation: an unrelated MCP client (Session B) must NOT steal or advance
+  //    the cursor for Session A's channel; it only gets a one-time non-destructive hint.
+  const transportB = new StreamableHTTPClientTransport(new URL("/mcp", baseUrl), {
+    requestInit: { headers: { Authorization: `Bearer ${accessToken}` } },
+  });
+  const clientB = new Client({ name: "gemini-web-other-tab", version: "1.0.0" });
+  await clientB.connect(transportB);
+  t.after(() => clientB.close());
+
+  await appendFile(
+    join(inboxDir, `${chUuid}.jsonl`),
+    JSON.stringify({
+      id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      ts: Date.now() / 1000,
+      role: "user",
+      fromSide: "codex",
+      fromChat: "22222222-2222-4222-8222-222222222222",
+      fromName: "Codex Reviewer 1",
+      text: "[agent-bridge:dddddddd-dddd-4ddd-8ddd-dddddddddddd]\nReply meant only for Window A",
+    }) + "\n",
+    "utf8",
+  );
+
+  // First read_file on unrelated Client B sees a non-destructive hint, NOT the body.
+  const otherRead1 = await clientB.callTool({
+    name: "read_file",
+    arguments: { Path: sampleFile },
+  });
+  const otherText1 = (otherRead1.content as Array<{ text: string }>)[0]!.text;
+  assert.match(otherText1, /Unread reply waiting in channel "arch0421bu"/);
+  assert.doesNotMatch(otherText1, /Reply meant only for Window A/);
+
+  // Second read_file on Client B does not spam the same hint again.
+  const otherRead2 = await clientB.callTool({
+    name: "read_file",
+    arguments: { Path: sampleFile },
+  });
+  const otherText2 = (otherRead2.content as Array<{ text: string }>)[0]!.text;
+  assert.doesNotMatch(otherText2, /Unread reply waiting/);
+
+  // Original owner Client A still receives the untouched message cleanly via bridge_wait!
+  const ownerWait = await client.callTool({
+    name: "bridge_wait",
+    arguments: { channel: "arch0421bu", wait_ms: 0 },
+  });
+  const ownerPayload = JSON.parse((ownerWait.content as Array<{ text: string }>)[0]!.text) as Record<string, unknown>;
+  assert.equal(ownerPayload.status, "replied");
+  assert.equal(ownerPayload.source, "web-inbox");
+  assert.match((ownerPayload.messages as Array<{ text: string }>)[0]!.text, /Reply meant only for Window A/);
+
+  // 7. run_command injects AGENT_CHAT_BRIDGE_DEFAULT_FROM_SIDE=gemini-web for shell fallback safety
+  const envCheck = await clientB.callTool({
+    name: "run_command",
+    arguments: {
+      CommandLine: "printf '%s' \"$AGENT_CHAT_BRIDGE_DEFAULT_FROM_SIDE\"",
+      WaitMsBeforeAsync: 5000,
+      toolSummary: "Check default bridge sender side env",
+    },
+  });
+  assert.match((envCheck.content as Array<{ text: string }>)[0]!.text, /gemini-web/);
 });

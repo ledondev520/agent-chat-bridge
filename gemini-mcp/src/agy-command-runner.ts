@@ -323,6 +323,7 @@ function buildCommandEnv(workspace: string): NodeJS.ProcessEnv {
   return {
     ...process.env,
     PWD: workspace,
+    AGENT_CHAT_BRIDGE_DEFAULT_FROM_SIDE: process.env.AGENT_CHAT_BRIDGE_DEFAULT_FROM_SIDE || "gemini-web",
     TERM: "dumb",
     COLUMNS: "80",
     LINES: "24",

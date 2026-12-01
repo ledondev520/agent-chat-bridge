@@ -134,12 +134,15 @@ export async function createServer(
     );
   }
 
+  let inFlightCalls = 0;
+
   app.get("/healthz", (_req, res) => {
     res.json({
       ok: true,
       name: "devspace-agy-bridge",
       version: DEVSPACE_VERSION,
       activeSessions: bridge.activeSessionCount(),
+      inFlightCalls,
       skillsCount: discoveredSkills.length,
       codeMode: Boolean(codeMode),
       bridgeInbox: Boolean(bridgeInbox),
@@ -174,6 +177,7 @@ export async function createServer(
 
       if (req.method === "DELETE") {
         bridge.dropMcpSession(incomingSessionId);
+        bridgeInbox?.dropMcpSession(incomingSessionId);
         res.status(200).end();
         return;
       }
@@ -209,70 +213,75 @@ export async function createServer(
         const { name, arguments: rawToolArgs } = callReq.params;
         const toolArgs = rawToolArgs as Record<string, unknown> | undefined;
         const t0 = Date.now();
-        let result: BridgeToolCallResult;
+        inFlightCalls += 1;
         try {
-          if (bridgeInbox?.isBridgeTool(name)) {
-            result = await bridgeInbox.callTool(name, toolArgs, requestAbort.signal);
-            logEvent(config.logging, "info", "tool_call", {
-              tool: name,
-              mcpSessionId: (incomingSessionId ?? "stateless").slice(0, 12),
-              durationMs: Date.now() - t0,
-              isError: Boolean(result.isError),
-            });
-          } else if (codeMode?.isCodeModeTool(name)) {
-            result = await codeMode.callTool(incomingSessionId, name, toolArgs);
-          } else {
-            result = await bridge.callTool(incomingSessionId, name, toolArgs);
-          }
-        } catch (error) {
-          result = {
-            content: [
-              {
-                type: "text" as const,
-                text: error instanceof Error ? error.message : String(error),
-              },
-            ],
-            isError: true,
-          };
-        }
-
-        if (bridgeInbox && !bridgeInbox.isBridgeTool(name)) {
+          let result: BridgeToolCallResult;
           try {
-            const inboxNotices = bridgeInbox.drainIdleUnreadNotices();
-            if (inboxNotices) {
-              const firstText = result.content.find(
-                (c): c is { type: "text"; text: string } => c.type === "text",
-              );
-              if (firstText) {
-                firstText.text += inboxNotices;
-              } else {
-                result.content.push({ type: "text", text: inboxNotices.trimStart() });
-              }
+            if (bridgeInbox?.isBridgeTool(name)) {
+              result = await bridgeInbox.callTool(name, toolArgs, requestAbort.signal, incomingSessionId);
+              logEvent(config.logging, "info", "tool_call", {
+                tool: name,
+                mcpSessionId: (incomingSessionId ?? "stateless").slice(0, 12),
+                durationMs: Date.now() - t0,
+                isError: Boolean(result.isError),
+              });
+            } else if (codeMode?.isCodeModeTool(name)) {
+              result = await codeMode.callTool(incomingSessionId, name, toolArgs);
+            } else {
+              result = await bridge.callTool(incomingSessionId, name, toolArgs);
             }
-          } catch {
-            // Inbox notice piggyback must never fail a primary tool call.
+          } catch (error) {
+            result = {
+              content: [
+                {
+                  type: "text" as const,
+                  text: error instanceof Error ? error.message : String(error),
+                },
+              ],
+              isError: true,
+            };
           }
-        }
 
-        if (config.activity.enabled && activityStore) {
-          try {
-            const outputText = result.content
-              .map((c) => (c.type === "text" ? c.text : `[${c.type}]`))
-              .join("\n");
-            activityStore.recordCall({
-              mcpSessionId: incomingSessionId,
-              tool: name,
-              args: toolArgs,
-              outputText,
-              durationMs: Date.now() - t0,
-              isError: Boolean(result.isError),
-            });
-          } catch {
-            // Activity journaling must never fail a primary tool call.
+          if (bridgeInbox && !bridgeInbox.isBridgeTool(name)) {
+            try {
+              const inboxNotices = bridgeInbox.drainIdleUnreadNotices(incomingSessionId);
+              if (inboxNotices) {
+                const firstText = result.content.find(
+                  (c): c is { type: "text"; text: string } => c.type === "text",
+                );
+                if (firstText) {
+                  firstText.text += inboxNotices;
+                } else {
+                  result.content.push({ type: "text", text: inboxNotices.trimStart() });
+                }
+              }
+            } catch {
+              // Inbox notice piggyback must never fail a primary tool call.
+            }
           }
-        }
 
-        return result;
+          if (config.activity.enabled && activityStore) {
+            try {
+              const outputText = result.content
+                .map((c) => (c.type === "text" ? c.text : `[${c.type}]`))
+                .join("\n");
+              activityStore.recordCall({
+                mcpSessionId: incomingSessionId,
+                tool: name,
+                args: toolArgs,
+                outputText,
+                durationMs: Date.now() - t0,
+                isError: Boolean(result.isError),
+              });
+            } catch {
+              // Activity journaling must never fail a primary tool call.
+            }
+          }
+
+          return result;
+        } finally {
+          inFlightCalls = Math.max(0, inFlightCalls - 1);
+        }
       });
 
       res.on("close", () => {
