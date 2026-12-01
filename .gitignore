@@ -7,5 +7,10 @@ __pycache__/
 *.py[cod]
 .venv/
 
+# Bundled Gemini Web MCP build artifacts
+gemini-mcp/node_modules/
+gemini-mcp/dist/
+gemini-mcp/package-lock.json
+
 # OS / editor
 .DS_Store

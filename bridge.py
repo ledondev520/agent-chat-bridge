@@ -27,7 +27,8 @@ import review_queue
 
 ROOT = Path(__file__).resolve().parent
 STATE = ROOT / 'receipts'
-SIDES = ('codex', 'antigravity', 'claude')
+GEMINI_MCP_DIR = ROOT / 'gemini-mcp'
+SIDES = ('codex', 'antigravity', 'claude', 'gemini-web')
 CLAUDE_PERMISSION_MODES = ('default', 'plan', 'acceptEdits', 'dontAsk', 'auto', 'bypassPermissions')
 UUID = re.compile(r'^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$')
 MAX_MESSAGE = 16384
@@ -42,6 +43,20 @@ class ResponseTooLarge(RuntimeError):
 
 def run(args, timeout=10):
     return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=True).stdout
+
+
+def run_queue(args, timeout=25):
+    # The CLI reports a failed optional resume on stderr and still exits successfully.
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, timeout=timeout, check=True).stdout
+
+
+def review_daemon_ready(cli, *, start=False):
+    try:
+        result = run([cli, 'app-server', 'daemon', 'start' if start else 'version'], timeout=5)
+        return json.loads(result)['status'] in ('running', 'started', 'alreadyRunning')
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return False
 
 
 def save(path, value):
@@ -87,6 +102,11 @@ def config():
                 or any(not isinstance(chat, str) or not UUID.fullmatch(chat) for chat in reviewers)
                 or len(set(reviewers)) != len(reviewers) or set(reviewers).intersection(retired)):
             raise ValueError('Codex review chats must be distinct active UUIDs and include the default Codex chat')
+    successors = c.get('codex_review_successors', {})
+    if not isinstance(successors, dict) or any(
+            previous not in retired or current not in c.get('codex_review_chats', [])
+            for previous, current in successors.items()):
+        raise ValueError('Review successors must map retired chats to active reviewers')
     blocked_ag = c.get('blocked_antigravity_chats', [])
     if not isinstance(blocked_ag, list) or any(not isinstance(chat, str) or not UUID.fullmatch(chat) for chat in blocked_ag):
         raise ValueError('Blocked Antigravity chats must be a list of UUIDs')
@@ -123,8 +143,20 @@ def resolve_sender_side(c, to, from_chat, from_side=None):
     configured = [side for side in SIDES if isinstance(c.get(side), str) and UUID.fullmatch(c[side])]
     if len(configured) == 2 and to in configured:
         return configured[1] if configured[0] == to else configured[0]
-    if to in ('codex', 'antigravity') and 'claude' not in configured:
+    if to in ('codex', 'antigravity') and 'claude' not in configured and 'gemini-web' not in configured:
         return 'codex' if to == 'antigravity' else 'antigravity'
+    if to == 'gemini-web':
+        codex_ids = set(c.get('codex_review_chats', [])) | set(c.get('retired_codex_review_chats', []))
+        if c.get('codex'):
+            codex_ids.add(c['codex'])
+        if os.environ.get('CODEX_THREAD_ID'):
+            codex_ids.add(os.environ['CODEX_THREAD_ID'])
+        if from_chat in codex_ids:
+            return 'codex'
+        if from_chat == c.get('antigravity'):
+            return 'antigravity'
+        if from_chat == c.get('claude'):
+            return 'claude'
     raise ValueError('Specify --from-side when more than two sides are configured')
 
 
@@ -175,6 +207,18 @@ def chat_name(side, chat):
                 return _clean_chat_name(row[0] if row else None)
             except sqlite3.Error:
                 pass
+    if side == 'gemini-web':
+        channels_path = STATE / 'web-inbox' / 'channels.json'
+        if channels_path.is_file():
+            try:
+                data = json.loads(channels_path.read_text(encoding='utf-8'))
+                if isinstance(data, dict):
+                    name = _clean_chat_name(data.get(chat))
+                    if name:
+                        return name
+            except (OSError, ValueError):
+                pass
+        return 'Gemini Web'
     return None
 
 
@@ -296,6 +340,8 @@ def _codex_transcript_paths(chat, include_older=False):
 
 def codex_messages(chat, last=4, marker=None):
     paths = _codex_transcript_paths(chat, include_older=bool(marker))
+    if not paths and marker and UUID.fullmatch(chat):
+        paths = list((Path.home() / '.codex/archived_sessions').glob('*-' + chat + '.jsonl'))
     if not paths:
         raise RuntimeError('Expected a local Codex transcript')
     for path in paths:
@@ -533,17 +579,66 @@ def send_lock(timeout, error):
         yield
 
 
-def send(c, to, message, message_id, ag_factory=None, command=run, chat=None, from_chat=None, review=False,
+def web_inbox_path(chat):
+    if not UUID.fullmatch(str(chat)):
+        raise ValueError('Target chat ID must be a UUID')
+    return STATE / 'web-inbox' / (chat + '.jsonl')
+
+
+def web_messages(chat, last=4, marker=None):
+    path = web_inbox_path(chat)
+    if not path.is_file():
+        return []
+    out = []
+    for raw in reverse_lines(path):
+        try:
+            row = json.loads(raw)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(row, dict) or not isinstance(row.get('text'), str):
+            continue
+        text = row['text']
+        item = {'role': row.get('role') or 'user', 'text': text}
+        for key in ('id', 'ts', 'fromSide', 'fromChat', 'fromName'):
+            if key in row and row[key] is not None:
+                item[key] = row[key]
+        out.append(item)
+        if marker and item['role'] == 'user' and text.startswith(marker):
+            break
+        if not marker and len(out) >= last:
+            break
+    out.reverse()
+    return out
+
+
+def append_web_inbox(chat, record):
+    path = web_inbox_path(chat)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    line = (json.dumps(record, ensure_ascii=False) + '\n').encode('utf-8')
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.chmod(path, 0o600)
+        view = memoryview(line)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def send(c, to, message, message_id, ag_factory=None, command=run_queue, chat=None, from_chat=None, review=False,
          from_side=None, claude_dispatch=dispatch_claude):
     """Idempotently deliver a message to an existing session and record a sanitized receipt."""
     if to not in SIDES:
-        raise ValueError('Target side must be codex, antigravity, or claude')
+        raise ValueError('Target side must be codex, antigravity, claude, or gemini-web')
     if not UUID.fullmatch(message_id):
         raise ValueError('Message ID must be a UUID')
     target_chat = resolve_chat(c, to, chat)
+    successor = c.get('codex_review_successors', {}).get(target_chat) if to == 'codex' else None
     retired_target = to == 'codex' and target_chat in c.get('retired_codex_review_chats', [])
     if retired_target:
-        target_chat = resolve_chat(c, 'codex')
+        target_chat = successor or resolve_chat(c, 'codex')
     if from_chat is not None and not UUID.fullmatch(str(from_chat)):
         raise ValueError('Sender chat ID must be a UUID')
     sender_side = resolve_sender_side(c, to, from_chat, from_side)
@@ -560,10 +655,10 @@ def send(c, to, message, message_id, ag_factory=None, command=run, chat=None, fr
     sender_name = chat_name(sender_side, from_chat) if from_chat else None
     header = direct_header(message_id, from_chat, sender_side, sender_name)
     reviewers = c.get('codex_review_chats', [c['codex']] if 'codex' in c else [])
-    pooled = to == 'codex' and len(reviewers) > 1 and (chat is None or retired_target)
+    pooled = to == 'codex' and len(reviewers) > 1 and (chat is None or (retired_target and not successor))
     with send_lock(3 if pooled else 0, f'Another bridge send is in progress; retry with the SAME ID {message_id}'):
         prior = json.loads(path.read_text()) if path.exists() else None
-        if prior and prior.get('routing') == 'review_pool' and to == 'codex' and chat == prior.get('requestedChat'):
+        if prior and prior.get('routing') in ('review_pool', 'review_successor') and to == 'codex' and chat == prior.get('requestedChat'):
             target_chat = prior['chat']
         elif not prior and pooled:
             target_chat = next_review_chat(reviewers)
@@ -615,6 +710,8 @@ def send(c, to, message, message_id, ag_factory=None, command=run, chat=None, fr
                 receipt['runStateTracked'] = True
             if chat is not None and chat != target_chat:
                 receipt['requestedChat'] = chat
+                if successor:
+                    receipt['routing'] = 'review_successor'
             if from_chat:
                 reply_to = {'side': sender_side, 'chat': from_chat}
                 if sender_name:
@@ -627,6 +724,8 @@ def send(c, to, message, message_id, ag_factory=None, command=run, chat=None, fr
                 receipt['reviewOwner'] = target_chat
                 if assignment:
                     receipt['reviewHeaderVersion'] = 2
+            if to == 'codex' and target_chat in c.get('codex_review_chats', []):
+                receipt['backgroundServerReady'] = review_daemon_ready(c['codex_cli'], start=True)
             receipt = attach_chat_names(receipt, resolve_reply=False)
             save(path, receipt)
             try:
@@ -649,10 +748,25 @@ def send(c, to, message, message_id, ag_factory=None, command=run, chat=None, fr
                 elif to == 'codex':
                     output = command([c['codex_cli'], 'queue', '--thread', target_chat, '--message', text, '--resume'], timeout=25)
                     receipt.update(status='queued', resumeWarning='warning' in output.lower())
-                else:
+                elif to == 'claude':
                     pid = claude_dispatch(claude_cli, target_chat, claude_info['cwd'], text,
                                           permission_mode=c.get('claude_permission_mode'), lock_fd=claude_lock_fd)
                     receipt.update(status='dispatched', pid=pid)
+                else:
+                    record = {
+                        'id': message_id,
+                        'ts': receipt['createdAt'],
+                        'role': 'user',
+                        'text': text,
+                    }
+                    if sender_side:
+                        record['fromSide'] = sender_side
+                    if from_chat:
+                        record['fromChat'] = from_chat
+                    if sender_name:
+                        record['fromName'] = sender_name
+                    append_web_inbox(target_chat, record)
+                    receipt.update(status='confirmed', transport='web-inbox')
             except Exception as error:
                 receipt['status'] = 'unknown'
                 receipt['errorType'] = type(error).__name__
@@ -688,6 +802,9 @@ def check_receipt(c, message_id):
             msgs = ag_messages(ag.read(r['chat'], **read_kwargs))
         elif r['to'] == 'claude':
             msgs = claude_messages(r['chat'], marker=marker)
+            allowed_roles = ('user',)
+        elif r['to'] == 'gemini-web':
+            msgs = web_messages(r['chat'], marker=marker)
             allowed_roles = ('user',)
         else:
             msgs = codex_messages(recipient, marker=marker)
@@ -1019,6 +1136,8 @@ def wait_reply(c, message_id, timeout=CLAUDE_RUN_TIMEOUT, poll_interval=1.0):
     while True:
         r = json.loads(path.read_text())
         side = r['to']
+        if side == 'gemini-web':
+            raise ValueError('wait is not supported for gemini-web targets; Gemini Web replies arrive via inbound bridge send')
         recipient = r.get('reviewOwner', r['chat'])
         outcome = None
         if not _transfer_inflight(r):
@@ -1176,6 +1295,89 @@ def review_action(c, action, message_id, chat):
         return {'action': 'finished', 'next': pull_review(c, chat)}
 
 
+def _parse_node_version(raw):
+    m = re.match(r'^v?(\d+)\.(\d+)\.(\d+)', (raw or '').strip())
+    return (int(m[1]), int(m[2]), int(m[3])) if m else None
+
+
+def _find_node():
+    """Find a Node.js binary matching gemini-mcp engines (>=22.19 <27), checking PATH then nvm."""
+    candidates = []
+    from_path = shutil.which('node')
+    if from_path:
+        candidates.append(Path(from_path))
+    nvm_dir = Path.home() / '.nvm/versions/node'
+    if nvm_dir.is_dir():
+        nvm_nodes = sorted(
+            nvm_dir.glob('v*/bin/node'),
+            key=lambda p: _parse_node_version(p.parent.parent.name) or (0, 0, 0),
+            reverse=True,
+        )
+        candidates.extend(nvm_nodes)
+    seen, found_versions = set(), []
+    for cand in candidates:
+        key = str(cand)
+        if key in seen or not cand.is_file():
+            continue
+        seen.add(key)
+        try:
+            ver_str = run([key, '-v'], timeout=5).strip()
+        except (OSError, subprocess.SubprocessError):
+            continue
+        ver = _parse_node_version(ver_str)
+        if ver:
+            found_versions.append(ver_str)
+            if (22, 19, 0) <= ver < (27, 0, 0):
+                return key
+    detail = f' (found: {", ".join(found_versions)})' if found_versions else ''
+    raise RuntimeError(f'Gemini Web MCP requires Node.js >= 22.19 (< 27){detail}')
+
+
+def run_gemini_web(action, extra_args=()):
+    """Manage the bundled gemini-mcp server with AGENT_CHAT_BRIDGE_BIN bound to this bridge.py."""
+    if not (GEMINI_MCP_DIR / 'package.json').is_file():
+        raise RuntimeError(f'Bundled gemini-mcp directory not found at {GEMINI_MCP_DIR}')
+    node_bin = _find_node()
+    node_dir = str(Path(node_bin).parent)
+    env = os.environ.copy()
+    env['PATH'] = node_dir + os.pathsep + env.get('PATH', '')
+    if (ROOT / 'config.json').is_file() or not (Path.home() / '.local/bin/agent-chat-bridge').exists():
+        env.setdefault('AGENT_CHAT_BRIDGE_BIN', str(Path(__file__).resolve()))
+    dist_cli = GEMINI_MCP_DIR / 'dist/cli.js'
+
+    silence_import = str(GEMINI_MCP_DIR / 'bin/silence-sqlite-warning.js')
+
+    if action == 'setup':
+        if not (GEMINI_MCP_DIR / 'node_modules').is_dir():
+            pm = shutil.which('pnpm', path=env['PATH']) or shutil.which('npm', path=env['PATH'])
+            if not pm:
+                raise RuntimeError('npm or pnpm is required to install gemini-mcp dependencies')
+            install_proc = subprocess.run([pm, 'install'], cwd=GEMINI_MCP_DIR, env=env)
+            if install_proc.returncode != 0:
+                return install_proc.returncode
+        npm_bin = shutil.which('npm', path=env['PATH'])
+        if not npm_bin:
+            raise RuntimeError('npm is required to build gemini-mcp')
+        build_proc = subprocess.run([npm_bin, 'run', 'build'], cwd=GEMINI_MCP_DIR, env=env)
+        if build_proc.returncode != 0:
+            return build_proc.returncode
+        proc = subprocess.run(
+            [node_bin, '--import', silence_import, str(dist_cli), 'init', *extra_args],
+            cwd=GEMINI_MCP_DIR, env=env,
+        )
+        return proc.returncode
+
+    if not dist_cli.is_file():
+        raise RuntimeError('Gemini Web MCP is not built yet; run: agent-chat-bridge gemini-web setup --public-url https://<your-tunnel-host>')
+
+    cmd = [node_bin, '--import', silence_import, str(dist_cli), action, *extra_args]
+    if action == 'serve':
+        os.chdir(GEMINI_MCP_DIR)
+        os.execvpe(node_bin, cmd, env)
+    proc = subprocess.run(cmd, cwd=GEMINI_MCP_DIR, env=env)
+    return proc.returncode
+
+
 def main():
     """Parse CLI subcommands and print JSON results."""
     if len(sys.argv) >= 6 and sys.argv[1] == '_claude-run':
@@ -1204,7 +1406,16 @@ def main():
         cmd = sub.add_parser(name)
         if name != 'review-pull':
             cmd.add_argument('id')
-    args = parser.parse_args(); c = config()
+    gw = sub.add_parser('gemini-web', help='Manage the bundled Gemini Web Custom MCP server (setup/serve/doctor/config)')
+    gw.add_argument('gw_action', choices=('setup', 'serve', 'doctor', 'config'))
+    gw.add_argument('gw_args', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.action == 'gemini-web':
+        code = run_gemini_web(args.gw_action, args.gw_args)
+        if code:
+            sys.exit(code)
+        return
+    c = config()
     if args.action == 'doctor':
         result = {'uiAutomation': False}
         if args.ag_chat is not None or 'antigravity' in c:
@@ -1234,6 +1445,8 @@ def main():
                     info['name'] = reviewer_name
             cx_info = {'chat': cx_chat, 'queueSupported': '--thread' in help_text,
                        'reviewChats': reviewers, 'reviewLoad': review_load}
+            if c.get('codex_review_chats'):
+                cx_info['backgroundServerReady'] = review_daemon_ready(c['codex_cli'])
             cx_name = chat_name('codex', cx_chat)
             if cx_name:
                 cx_info['chatName'] = cx_name
@@ -1244,6 +1457,10 @@ def main():
             info = claude_session_info(cl_chat)
             result['claude'] = {'chat': cl_chat, 'cli': cli, 'cwd': info['cwd'],
                                 'model': info['model'], 'busy': claude_busy(cl_chat)}
+        if 'gemini-web' in c:
+            web_chat = resolve_chat(c, 'gemini-web')
+            result['geminiWeb'] = {'chat': web_chat, 'transport': 'web-inbox',
+                                   'chatName': chat_name('gemini-web', web_chat)}
     elif args.action == 'model':
         result = model_evidence(open_antigravity().read(resolve_chat(c, 'antigravity', args.chat), last=1))
     elif args.action == 'read':
@@ -1254,6 +1471,8 @@ def main():
             msgs = ag_messages(open_antigravity().read(target_chat, last=args.last))
         elif args.side == 'claude':
             msgs = claude_messages(target_chat, last=args.last)
+        elif args.side == 'gemini-web':
+            msgs = web_messages(target_chat, last=args.last)
         else:
             msgs = codex_messages(target_chat, last=args.last)
         result = msgs[-args.last:]
@@ -1265,6 +1484,8 @@ def main():
         result = review_action(c, args.action, getattr(args, 'id', None), os.environ.get('CODEX_THREAD_ID'))
     else:
         if args.wait:
+            if args.to == 'gemini-web':
+                raise ValueError('wait is not supported for gemini-web targets; Gemini Web replies arrive via inbound bridge send')
             _validate_timeout(args.wait_timeout)
         text = args.file.read_text() if args.file else args.message
         result = send(c, args.to, text, args.id or str(uuid.uuid4()), chat=args.chat,

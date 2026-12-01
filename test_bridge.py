@@ -117,6 +117,43 @@ class Tests(unittest.TestCase):
             self.send('中' * 6000)
         self.assertEqual(self.ag.calls, 0)
 
+    def test_reviewer_wakes_daemon_once_and_keeps_stderr_warning(self):
+        self.c['codex_review_chats'] = [self.c['codex']]
+        calls = []
+
+        def native(args, **kwargs):
+            calls.append(args[1])
+            if args[1] == 'app-server':
+                self.assertEqual(args[2:], ['daemon', 'start'])
+                raise OSError('daemon unavailable')
+            self.assertEqual(kwargs['stderr'], bridge.subprocess.STDOUT)
+            return bridge.subprocess.CompletedProcess(args, 0, stdout='Queued.\nWarning: resume failed')
+
+        with patch.object(bridge.subprocess, 'run', side_effect=native):
+            r = bridge.send(self.c, 'codex', 'review', MID)
+            self.assertEqual(bridge.send(self.c, 'codex', 'review', MID), r)
+        self.assertEqual(calls, ['app-server', 'queue'])
+        self.assertEqual((r['status'], r['resumeWarning'], r['backgroundServerReady']), ('queued', True, False))
+
+    def test_daemon_health_probe_and_start_are_distinct(self):
+        with patch.object(bridge, 'run', side_effect=['{"status":"running"}', '{"status":"alreadyRunning"}']) as cli:
+            self.assertTrue(bridge.review_daemon_ready('codex'))
+            self.assertTrue(bridge.review_daemon_ready('codex', start=True))
+        self.assertEqual([call.args[0][-1] for call in cli.call_args_list], ['version', 'start'])
+
+    def test_confirm_archived_return_without_enabling_live_dispatch(self):
+        chat = self.c['codex']
+        directory = Path.home() / '.codex' / 'archived_sessions'
+        directory.mkdir(parents=True)
+        marker = '[agent-bridge:' + MID + ']'
+        item = {'type':'response_item','payload':{'type':'message','role':'user',
+                'content':[{'type':'input_text','text':marker+' 结论已送达'}]}}
+        (directory / ('rollout-example-'+chat+'.jsonl')).write_text(json.dumps(item)+'\n')
+        bridge.save(bridge.STATE / (MID+'.json'), {'to':'codex','id':MID,'chat':chat,'status':'queued'})
+        self.assertEqual(bridge.check_receipt(self.c,MID)['status'],'confirmed')
+        with self.assertRaises(RuntimeError):
+            bridge.codex_messages(chat,last=1)
+
     def test_codex_queues_exact_bound_chat_without_model_override(self):
         calls = []
         result = self.send(side='codex', command=lambda args, **kw: calls.append(args) or 'queued')
@@ -396,6 +433,68 @@ class Tests(unittest.TestCase):
             checked = bridge.check_receipt(self.c, MID)
             self.assertEqual(checked['chatName'], 'Feature Chat Sub')
             self.assertEqual(checked['replyTo']['chatName'], 'Code Review | Reviewer One')
+
+    def test_gemini_web_inbox_roundtrip_idempotency_and_sender_inference(self):
+        web_chat = '99999999-9999-4999-8999-999999999999'
+        cx = self.c['codex']
+        inbox_dir = bridge.STATE / 'web-inbox'
+        inbox_dir.mkdir(parents=True, exist_ok=True)
+        (inbox_dir / 'channels.json').write_text(json.dumps({web_chat: 'Gemini Web (arch0421bu)'}), encoding='utf-8')
+
+        out = bridge.send(self.c, 'gemini-web', 'CR passed: LGTM', MID, chat=web_chat, from_chat=cx)
+        self.assertEqual(out['status'], 'confirmed')
+        self.assertEqual(out['transport'], 'web-inbox')
+        self.assertEqual(out['chatName'], 'Gemini Web (arch0421bu)')
+        self.assertEqual(out['replyTo'], {'side': 'codex', 'chat': cx})
+        self.assertNotIn('CR passed: LGTM', (bridge.STATE / f'{MID}.json').read_text(encoding='utf-8'))
+
+        self.assertEqual(bridge.send(self.c, 'gemini-web', 'CR passed: LGTM', MID, chat=web_chat, from_chat=cx), out)
+        inbox_file = bridge.web_inbox_path(web_chat)
+        self.assertEqual(len(inbox_file.read_text(encoding='utf-8').splitlines()), 1)
+        self.assertEqual(inbox_file.stat().st_mode & 0o777, 0o600)
+
+        with inbox_file.open('ab') as f:
+            f.write(b'{"id":"partial')
+        msgs = bridge.web_messages(web_chat, last=4)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn(f'[agent-bridge:{MID}] [reply-to:codex:{cx}]', msgs[0]['text'])
+        self.assertEqual(msgs[0]['fromSide'], 'codex')
+        self.assertEqual(bridge.check_receipt(self.c, MID)['status'], 'confirmed')
+
+        with self.assertRaisesRegex(ValueError, 'gemini-web'):
+            bridge.wait_reply(self.c, MID, timeout=1)
+
+        mid2 = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+        sent = []
+        out2 = bridge.send(self.c, 'codex', 'please review', mid2, from_chat=web_chat, from_side='gemini-web',
+                           command=lambda args, **kw: sent.append(args) or 'queued')
+        self.assertEqual(out2['replyTo'], {'side': 'gemini-web', 'chat': web_chat, 'chatName': 'Gemini Web (arch0421bu)'})
+        self.assertIn(f'[reply-to:gemini-web:{web_chat}] [from-name:Gemini Web (arch0421bu)]', sent[0][5])
+
+    def test_gemini_web_cli_wrapper_validates_build_and_injects_bridge_env(self):
+        self.assertEqual(bridge._parse_node_version('v22.22.3'), (22, 22, 3))
+        fake_mcp = Path(self.tmp.name) / 'gemini-mcp'
+        fake_mcp.mkdir()
+        (fake_mcp / 'package.json').write_text('{}', encoding='utf-8')
+        with patch.object(bridge, 'GEMINI_MCP_DIR', fake_mcp), patch.object(bridge, '_find_node', return_value='/usr/local/bin/node'):
+            with self.assertRaisesRegex(RuntimeError, 'gemini-web setup'):
+                bridge.run_gemini_web('doctor')
+            (fake_mcp / 'dist').mkdir()
+            (fake_mcp / 'dist/cli.js').write_text('', encoding='utf-8')
+            captured = {}
+
+            def fake_run(cmd, cwd=None, env=None, **kw):
+                captured['cmd'] = cmd
+                captured['cwd'] = cwd
+                captured['env'] = env
+                return type('P', (), {'returncode': 0})()
+
+            with patch.object(bridge.subprocess, 'run', side_effect=fake_run):
+                self.assertEqual(bridge.run_gemini_web('doctor', ['--verbose']), 0)
+            self.assertEqual(captured['cwd'], fake_mcp)
+            self.assertEqual(captured['cmd'][2], str(fake_mcp / 'bin/silence-sqlite-warning.js'))
+            self.assertEqual(captured['cmd'][3:], [str(fake_mcp / 'dist/cli.js'), 'doctor', '--verbose'])
+            self.assertEqual(captured['env']['AGENT_CHAT_BRIDGE_BIN'], str(Path(bridge.__file__).resolve()))
 
 
 if __name__ == '__main__':
